@@ -68,7 +68,7 @@
       "_paths_note": "Inline turbospectrum paths resolve against project_root (the repo root), NOT relative to this file. Leave model_atmosphere_path empty to auto-locate input_files/model_atmospheres/1D/marcs_standard_comp (also handles the nested-extract layout).",
       "model_atmosphere_path": "",
       "linelist_path": "input_files/linelists",
-      "linelist_files": ["nlte_ges_linelist_jmg16jan2026_I_II"],
+      "linelist_files": ["nlte_only_ges_linelist_4sep2026.txt", "vald_8000_8500_and_8950_9800_nlte_4sep_2026.txt"],
       "model_opac_dir": "COM/contopac"
     },
     "synthesis_parameters": {

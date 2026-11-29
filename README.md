@@ -1,30 +1,73 @@
-# TurbospectrumNLTE (aka Turbospectrum2020)
-Public
+# Turbospectrum NLTE + ML grid pipeline
 
-Synthetic stellar spectra calculator LTE / NLTE
+[![tests](https://github.com/maja-jablonska/Turbospectrum_NLTE/actions/workflows/tests.yml/badge.svg)](https://github.com/maja-jablonska/Turbospectrum_NLTE/actions/workflows/tests.yml)
 
-Bertrand Plez
-LUPM, Montpellier University, France
+A config-driven, restartable Python pipeline around the **Turbospectrum** LTE/NLTE
+radiative-transfer code, for generating **large synthetic stellar spectral grids**
+(10^4 to 10^6 spectra) for machine-learning emulators and training sets.
 
-in collaboration with Jeff Gerber, Ekaterina Magg, and Maria Bergemann
+What the wrapper adds on top of Turbospectrum:
 
-The next version of TS (Turbospectrum), with NLTE capabilities.
-In order to compute NLTE stellar spectra, additional data is needed.
-See documentation in DOC folder
+- **One config file per grid.** Latin-hypercube (ML) or regular Cartesian sampling, wavelength window,
+  LTE/NLTE switch, line lists, atmospheres and outputs all come from one JSON file, and that config's
+  hash goes into the output provenance.
+- **Shard-first, resumable synthesis.** The grid is split into independent shards that can run on a laptop,
+  a workstation pool or an HPC array job. Interrupted runs resume only the missing shards, and every write is
+  atomic (temp file + rename).
+- **ML-ready output.** Spectra go into a chunked Zarr store with parameters, wavelengths, provenance
+  (config hash, git SHA, line list / atmosphere identifiers) and an `index.parquet` lookup table.
+  Rechunking/splitting tools and a JAX dataloader are included.
+- **Validation before merge.** Shard completeness, wavelength consistency and NaN checks fail loudly.
+- **MARCS atmosphere handling.** Nearest-model selection or on-the-fly interpolation, with grid-bounds warnings.
 
-A wrapper can be found there: 
-https://github.com/EkaterinaSe/TurboSpectrum-Wrapper/
-and another one there:
-https://github.com/JGerbs13/TSFitPy
+The Fortran code in `source/` is **Turbospectrum (v20, with NLTE)** by Bertrand Plez (LUPM, Montpellier),
+in collaboration with Jeff Gerber, Ekaterina Magg and Maria Bergemann. It is included unchanged in
+scope. The Python wrapper (`scripts/`, `configs/`, `tests/`) is by Maja Jablonska. See
+[Citing](#citing) if you use either.
 
-Ida Hellqvist (https://github.com/littlepadawan) has developped a wrapper (TASS) that allows the automatic generation of large amounts of synthetic spectra from a grid of model atmospheres. It is available there:
-https://github.com/littlepadawan/TASS
+> **Status:** used in production for HARPS-range FGK(M) grids on NCI Gadi (PBS). Local runs work on
+> Linux/macOS. PBS templates for Gadi live in `examples/gadi/`; other schedulers (e.g. Slurm) can
+> drive the same per-shard command, see [HPC on other clusters](#hpc-on-other-clusters).
 
-Her Bachelor thesis is available here: 
-https://uu.diva-portal.org/smash/record.jsf?pid=diva2:1880829
+## Quickstart (local, about 10 minutes)
 
-Molecular line lists can be found at: 
-https://box.in2p3.fr/s/Sn72KPCmC8rYQqa
+```bash
+git clone https://github.com/maja-jablonska/Turbospectrum_NLTE.git && cd Turbospectrum_NLTE
+python -m pip install -r requirements-dev.txt     # Python >= 3.10
+make -C exec-gf all                               # needs gfortran; builds babsma_lu, bsyn_lu
+./scripts/download_data.sh --atmospheres MARCS --linelists
+python scripts/pipeline_from_config.py --config configs/pipeline/config_quickstart.example.json
+```
+
+That synthesizes 8 spectra over 8500-8570 A into `runs/quickstart/outputs/zarr/synthesized_spectra.zarr`.
+For a real grid, copy `config_pipeline.example.json` and follow the [Setup Guide](#setup-guide).
+
+```python
+import zarr
+z = zarr.open("runs/quickstart/outputs/zarr/synthesized_spectra.zarr", mode="r")
+z["flux"].shape, z["wavelength"][:5], list(z["param_names"][:])
+```
+
+## Citing
+
+If you use this pipeline, please cite Turbospectrum and its NLTE implementation:
+
+- Plez, B. 2012, *Turbospectrum: Code for spectral synthesis*, Astrophysics Source Code Library, ascl:1205.004
+- Gerber, J. M., Magg, E., Plez, B., Bergemann, M., et al. 2023, A&A, 669, A43
+  (*Non-LTE radiative transfer with Turbospectrum*)
+
+and this repository (see `CITATION.cff`, which also feeds GitHub's "Cite this repository" button). Please also
+cite the model atmospheres (e.g. MARCS: Gustafsson et al. 2008), line lists (e.g. VALD, Gaia-ESO) and NLTE
+model atoms/departure grids that your configuration uses.
+
+## Related wrappers
+
+- TSFitPy (spectral fitting): https://github.com/JGerbs13/TSFitPy
+- TurboSpectrum-Wrapper: https://github.com/EkaterinaSe/TurboSpectrum-Wrapper/
+- TASS (grid generation by Ida Hellqvist): https://github.com/littlepadawan/TASS,
+  thesis: https://uu.diva-portal.org/smash/record.jsf?pid=diva2:1880829
+
+Molecular line lists: https://box.in2p3.fr/s/Sn72KPCmC8rYQqa. NLTE documentation is in `DOC/`.
 
 ## Setup Guide
 
@@ -35,8 +78,8 @@ End-to-end, from a fresh clone to a synthesized spectra store. Each step links t
 - A Fortran compiler: `gfortran` (default), or Intel `ifort` / `ifx`.
 - Python 3.10+ with the pipeline dependencies:
   ```bash
-  pip install numpy zarr numcodecs polars pytest
-  # optional extras: "jax[cpu]" (training dataloader), pandas/pyarrow
+  python -m pip install -r requirements-dev.txt
+  # optional extras: requirements-flax-ml.txt (JAX training stack), astropy/pyvo (survey downloaders)
   ```
 
 ### 1. Build the Fortran binaries
@@ -111,7 +154,7 @@ You don't have to download data or hand-write any of this. The fast path:
 
 ```bash
 # 1. Download the NLTE data AND generate a matching DATA/SPECIES_LTE_NLTE.dat
-#    (the shipped one points at an HPC path; this writes one for YOUR machine,
+#    (the shipped one points at DATA/ATOM and DATA/DEP; this writes one for YOUR machine,
 #     backing up any existing file). Restrict NLTE species with --nlte Fe Mg ...
 python3 scripts/setup_nlte.py
 
@@ -453,7 +496,7 @@ shard_count    = ceil(row_count / rows_per_shard)
 
 If both are supplied and `SHARD_COUNT × ROWS_PER_SHARD` is short of the row count, `SHARD_COUNT` wins and `ROWS_PER_SHARD` is raised to cover every row (with a warning). If neither is supplied:
 
-- `turbospectrum_pipeline_example.pbs` (the single script for both LHS and regular grids) reads `runtime.shard_count` / `runtime.rows_per_shard` from config, or `SHARD_COUNT` / `ROWS_PER_SHARD` from the environment
+- `examples/gadi/turbospectrum_pipeline_example.pbs` (the single script for both LHS and regular grids) reads `runtime.shard_count` / `runtime.rows_per_shard` from config, or `SHARD_COUNT` / `ROWS_PER_SHARD` from the environment
 - in array mode (`qsub -J 0-(N-1)`) the pipeline script infers `SHARD_COUNT=N` from the submitted range and fails if it cannot
 
 You can preview the resolved layout before submitting:
@@ -478,10 +521,10 @@ init -> an array of `TASKS` -> finalize, chained with `afterok`, all writing int
 final store (`scripts/rechunk_zarr.py`):
 
 ```bash
-INPUT_ZARR=/g/data/y89/mj8805/your_input.zarr \
-OUTPUT_ZARR=/scratch/mk27/$USER/harps2_ml.zarr \
+INPUT_ZARR=/g/data/$PROJECT/$USER/your_input.zarr \
+OUTPUT_ZARR=/scratch/$PROJECT/$USER/harps2_ml.zarr \
 TASKS=10 \
-bash rechunk_array_example.pbs
+bash examples/gadi/rechunk_array_example.pbs
 ```
 
 For synthesis array jobs, compute the layout first or set the matching `-J` range yourself:
@@ -491,9 +534,9 @@ python3 scripts/resolve_shard_layout.py \
   --zarr-path runs/local-dev/outputs/grids/parameter_grid.zarr \
   --rows-per-shard 128
 
-qsub -J 0-9 -v CONFIG_PATH=configs/pipeline/config_pipeline.json,SHARD_COUNT=10 turbospectrum_pipeline_example.pbs
+qsub -J 0-9 -v CONFIG_PATH=configs/pipeline/config_pipeline.json,SHARD_COUNT=10 examples/gadi/turbospectrum_pipeline_example.pbs
 
-qsub -J 0-9 -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,SHARD_COUNT=10,WORKERS=32 turbospectrum_pipeline_example.pbs
+qsub -J 0-9 -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,SHARD_COUNT=10,WORKERS=32 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 The array wrappers now log `ROW_COUNT`, `ROWS_PER_SHARD`, `SHARD_COUNT`, and `ARRAY_RANGE` so it is obvious how the grid is being split before any synthesis work starts.
@@ -581,10 +624,47 @@ For integration-level validation (config parsing, grid generation, optional sing
 On Gadi:
 
 ```bash
-qsub scripts/test_pipeline_gadi.pbs
+qsub examples/gadi/test_pipeline_gadi.pbs
 # or with overrides:
-qsub -v PROJECT=mk27,MAMBA_ENV_NAME=astro,CONFIG_PATH=configs/pipeline/config_pipeline.json scripts/test_pipeline_gadi.pbs
+qsub -v PROJECT=<project>,MAMBA_ENV_NAME=astro,CONFIG_PATH=configs/pipeline/config_pipeline.json examples/gadi/test_pipeline_gadi.pbs
 ```
+
+## HPC on other clusters
+
+The PBS scripts in `examples/gadi/` add Gadi conveniences (jobfs staging, locking, resume bookkeeping), but the
+pipeline itself is three scheduler-agnostic commands. Any scheduler that can run an array job and a dependent
+job can drive it:
+
+```bash
+CFG=configs/pipeline/my_grid.json; N=100        # N shards
+# 1. grid only (once)
+python scripts/pipeline_from_config.py --config $CFG --skip-synthesis
+# 2. one task per shard, i = 0..N-1 (independent and idempotent; rerun any that failed)
+python scripts/pipeline_from_config.py --config $CFG --skip-grid --synthesis-mode sharded --shard-index $i --shard-count $N
+# 3. after all shards: validate + merge
+python scripts/validate_dataset.py --shard-dir <run_root>/outputs/shards --expected-shards $N   # completeness / wavelength / NaN
+python scripts/merge_spectra_shards.py --shard-dir <run_root>/outputs/shards \
+    --grid-zarr <run_root>/outputs/grids/parameter_grid.zarr --output-zarr <run_root>/outputs/zarr/synthesized_spectra.zarr
+```
+
+A Slurm sketch (untested; adapt account/partition/time):
+
+```bash
+grid=$(sbatch --parsable --wrap "python scripts/pipeline_from_config.py --config $CFG --skip-synthesis")
+shards=$(sbatch --parsable --dependency=afterok:$grid --array=0-$((N-1)) --cpus-per-task=32 \
+  --wrap "python scripts/pipeline_from_config.py --config $CFG --skip-grid --synthesis-mode sharded --shard-index \$SLURM_ARRAY_TASK_ID --shard-count $N --workers 32")
+sbatch --dependency=afterany:$shards --wrap "python scripts/merge_spectra_shards.py ..."
+```
+
+Set `OMP_NUM_THREADS=1` (and the MKL/OpenBLAS equivalents) in each task; parallelism comes from shards and
+`--workers`, not threads. Read `SYSTEM_RULES.md` and `FAILURE_MODES.md` before a large run. Contributions of tested
+Slurm/SGE templates are welcome.
+
+### Gadi (NCI) site notes
+
+The PBS scripts carry no project, queue, storage or mail directives. Pass them with
+`qsub -P <project> -q normal -l storage=scratch/<project>+gdata/<project> ...`, or export
+`PROJECT`/`QUEUE`/`STORAGE`/`MAIL` and use `scripts/submit_pipeline.sh`, which adds them to all three chained jobs.
 
 ## Main Gadi Synthesis (PBS)
 
@@ -593,32 +673,32 @@ login node (finalize runs `afterany`, so it merges whatever finished and exits 3
 the merge is partial; resubmitting fills in only the missing shards):
 
 ```bash
-scripts/submit_pipeline.sh configs/pipeline/config_harps_ml.json 500 RUN_ROOT=/scratch/mk27/$USER/harps,WORKERS=48
+scripts/submit_pipeline.sh configs/pipeline/config_harps_ml.json 500 RUN_ROOT=/scratch/$PROJECT/$USER/harps,WORKERS=48
 DRY_RUN=1 scripts/submit_pipeline.sh ...   # print the qsub commands only
 ```
 
 For long sharded production runs as a single job (worker pool), use:
 
 ```bash
-qsub turbospectrum_pipeline_example.pbs
+qsub examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Common overrides:
 
 ```bash
-qsub -v MAMBA_ENV_NAME=astro,CONFIG_PATH=configs/pipeline/config_pipeline.json,RUN_ROOT=/scratch/mk27/$USER/turbospec,WORKERS=16,ROWS_PER_SHARD=32 turbospectrum_pipeline_example.pbs
+qsub -v MAMBA_ENV_NAME=astro,CONFIG_PATH=configs/pipeline/config_pipeline.json,RUN_ROOT=/scratch/$PROJECT/$USER/turbospec,WORKERS=16,ROWS_PER_SHARD=32 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Post-processing tuning overrides (optional):
 
 ```bash
-qsub -v WORKERS=32,VALIDATE_WORKERS=32,MERGE_CHUNK_ROWS=128 turbospectrum_pipeline_example.pbs
+qsub -v WORKERS=32,VALIDATE_WORKERS=32,MERGE_CHUNK_ROWS=128 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Optional early-abort safety:
 
 ```bash
-qsub -v CONSECUTIVE_FAILURE_ABORT_THRESHOLD=3 turbospectrum_pipeline_example.pbs
+qsub -v CONSECUTIVE_FAILURE_ABORT_THRESHOLD=3 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Behavior summary:
@@ -636,37 +716,37 @@ Behavior summary:
 
 ## Regular-grid Gadi Synthesis (PBS)
 
-Regular (Cartesian) grids use the **same** `turbospectrum_pipeline_example.pbs` as LHS/ML
+Regular (Cartesian) grids use the **same** `examples/gadi/turbospectrum_pipeline_example.pbs` as LHS/ML
 grids — the grid type lives in the config (`grid.sampling: "grid"` with a `grid.axes` block),
 not in the script name. There is no separate regular-grid PBS script. Just point
 `CONFIG_PATH` at a regular-grid config:
 
 ```bash
-qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json turbospectrum_pipeline_example.pbs
+qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Single-job chunked run:
 
 ```bash
-qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,ROWS_PER_SHARD=128,WORKERS=32 turbospectrum_pipeline_example.pbs
+qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,ROWS_PER_SHARD=128,WORKERS=32 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 PBS array synthesis:
 
 ```bash
-qsub -J 0-511 -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,ROWS_PER_SHARD=128,WORKERS=32 turbospectrum_pipeline_example.pbs
+qsub -J 0-511 -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,ROWS_PER_SHARD=128,WORKERS=32 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Finalize/merge after the array completes:
 
 ```bash
-qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,FINALIZE_ONLY=1 turbospectrum_pipeline_example.pbs
+qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,FINALIZE_ONLY=1 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Generate the grid only (no synthesis/merge), e.g. to inspect it before a large run:
 
 ```bash
-qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,SKIP_SYNTHESIS=1 turbospectrum_pipeline_example.pbs
+qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,SKIP_SYNTHESIS=1 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Behavior summary:
@@ -684,23 +764,23 @@ Behavior summary:
 For a very small Fe NLTE smoke test on Gadi, using the regular-grid workflow and ASCII departures, use:
 
 ```bash
-qsub turbospectrum_regular_grid_nlte_tiny_gadi.pbs
+qsub examples/gadi/turbospectrum_regular_grid_nlte_tiny_gadi.pbs
 ```
 
 Tiny PBS array version:
 
 ```bash
-qsub turbospectrum_regular_grid_nlte_tiny_array_gadi.pbs
+qsub examples/gadi/turbospectrum_regular_grid_nlte_tiny_array_gadi.pbs
 ```
 
 Finalize-only follow-up after the tiny array completes:
 
 ```bash
-qsub turbospectrum_regular_grid_nlte_tiny_finalize_gadi.pbs
+qsub examples/gadi/turbospectrum_regular_grid_nlte_tiny_finalize_gadi.pbs
 ```
 
 Notes:
-- these are thin wrappers that set a few defaults and then `exec` the unified `turbospectrum_pipeline_example.pbs`
+- these are thin wrappers that set a few defaults and then `exec` the unified `examples/gadi/turbospectrum_pipeline_example.pbs`
 - these wrappers default to `configs/pipeline/config_regular_grid_nlte_fe_tiny_gadi.json`
 - the tiny config uses 8 grid rows and defaults to `ROWS_PER_SHARD=2`, so the array job intentionally overshoots and lets extra tasks exit cleanly
 - outputs default under `/scratch/<PROJECT>/<USER>/Turbospectrum_NLTE_regular_nlte_tiny` unless you override `RUN_ROOT`
@@ -708,7 +788,7 @@ Notes:
 
 ## W&B on Gadi/HPC (MLP)
 
-W&B defaults for `wandb_agent.pbs` and `wandb_sync.pbs` are now centralized in:
+W&B defaults for `examples/gadi/wandb_agent.pbs` and `examples/gadi/wandb_sync.pbs` are now centralized in:
 
 `configs/training/wandb_hpc.env`
 

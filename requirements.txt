@@ -1,0 +1,8 @@
+# Core runtime dependencies of the grid / synthesis / merge pipeline (scripts/).
+# Optional extras: requirements-flax-ml.txt (JAX training stack), astropy/pyvo (survey downloaders).
+numpy>=1.24
+zarr>=2.16
+numcodecs
+pyyaml
+polars
+pyarrow

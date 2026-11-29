@@ -1,0 +1,46 @@
+cff-version: 1.2.0
+message: >-
+  If you use this software, please cite it as below, together with the
+  Turbospectrum references listed under "references".
+title: "Turbospectrum NLTE + ML grid pipeline"
+type: software
+authors:
+  - family-names: Jablonska
+    given-names: Maja
+  - family-names: Plez
+    given-names: Bertrand
+    affiliation: "LUPM, Université de Montpellier"
+license: GPL-3.0
+repository-code: "https://github.com/maja-jablonska/Turbospectrum_NLTE"
+keywords:
+  - stellar spectroscopy
+  - spectral synthesis
+  - NLTE
+  - radiative transfer
+  - machine learning
+  - emulator training data
+references:
+  - type: software
+    title: "Turbospectrum: Code for spectral synthesis"
+    authors:
+      - family-names: Plez
+        given-names: Bertrand
+    year: 2012
+    identifiers:
+      - type: other
+        value: "ascl:1205.004"
+  - type: article
+    title: "Non-LTE radiative transfer with Turbospectrum"
+    authors:
+      - family-names: Gerber
+        given-names: Jeffrey M.
+      - family-names: Magg
+        given-names: Ekaterina
+      - family-names: Plez
+        given-names: Bertrand
+      - family-names: Bergemann
+        given-names: Maria
+    journal: "Astronomy & Astrophysics"
+    volume: 669
+    start: A43
+    year: 2023
