@@ -11,7 +11,10 @@ A grid of synthetic spectra usually needs a few dozen to a few thousand of the
 2. streams the grid once, decompressing the ``.bin.zip`` on the fly when it is remote
    or zipped, and stops as soon as the last selected record has been read;
 3. writes one ASCII departure file per model, in the format and naming that the
-   pipeline's ASCII workflow reads (``nlte_ascii_departures`` in a pipeline config).
+   pipeline's ASCII workflow reads (``nlte_ascii_departures`` in a pipeline config);
+4. downloads the element's model atom (unless it is already present) and writes a
+   species map (``SPECIES_LTE_NLTE_<El>.dat``) with that element set to NLTE, so a
+   config for any element needs only the two snippets printed at the end.
 
 Nothing larger than one record (~0.3 MB for Fe) is held in memory or written to disk.
 
@@ -27,10 +30,15 @@ Examples::
     python scripts/fetch_nlte_departures.py Fe --grid /data/NLTEgrid4TS_Fe_MARCS_May-07-2021.bin \\
         --aux /data/auxData_Fe_MARCS_May-07-2021.dat --teff 4500:6500 --logg 3.5:5 --feh -2:0.5
 
-Then point a pipeline config at the output directory::
+Then point a pipeline config at the output directory and the species map (the
+script prints both snippets with the paths filled in)::
 
-    "nlte_ascii_departures": {"directory": "input_files/nlte_data/ascii/Fe", "species": "Fe",
+    "nlte_ascii_departures": {"directory": "input_files/nlte_data/ascii/Mg", "species": "Mg",
                               "abundance_column": "feh", "abundance_scale": "relative", "match": "nearest"}
+    "turbospectrum": {"overrides": {"nlte": {"enabled": true,
+        "nlte_info_file": "input_files/nlte_data/species_maps/SPECIES_LTE_NLTE_Mg.dat"}}}
+
+One element is treated in NLTE per run (the ASCII workflow overrides one species).
 
 A rerun skips models whose file already exists, so an interrupted fetch can simply be
 restarted (the stream restarts from the beginning of the grid).
@@ -303,12 +311,78 @@ def keeper_file_url(element: str, name: str) -> str:
 
 def pick_marcs_files(listing: Sequence[dict]) -> Tuple[str, str]:
     """(grid file name, aux file name) for the MARCS (1D) grid in a Keeper element folder."""
-    names = [d["file_name"] for d in listing if not d.get("is_dir")]
+    # The STAGGER (3D) files are excluded explicitly: some carry "_marcs_names" in their name.
+    names = [d["file_name"] for d in listing if not d.get("is_dir") and "stagger" not in d["file_name"].lower()]
     grids = sorted(n for n in names if n.lower().startswith("nltegrid") and "_marcs_" in n.lower())
     auxes = sorted(n for n in names if n.lower().startswith("auxdata") and "_marcs_" in n.lower())
     if not grids or not auxes:
         raise FileNotFoundError(f"no MARCS NLTEgrid/auxData pair in listing: {names}")
     return grids[0], auxes[0]
+
+
+def pick_model_atom(listing: Sequence[dict], preferred: Optional[str] = None) -> str:
+    """The model atom file in a Keeper element folder.
+
+    With several ``atom.*`` files the one ending in ``_ref`` (the reference model,
+    e.g. O's ``atom.o41f_ref``) is taken; otherwise ``preferred`` must name one.
+    """
+    atoms = sorted(d["file_name"] for d in listing if not d.get("is_dir") and d["file_name"].startswith("atom."))
+    if preferred:
+        if preferred not in atoms:
+            raise FileNotFoundError(f"model atom {preferred!r} not on the share; available: {atoms}")
+        return preferred
+    if len(atoms) == 1:
+        return atoms[0]
+    ref = [a for a in atoms if a.endswith("_ref")]
+    if len(ref) == 1:
+        return ref[0]
+    raise ValueError(f"several model atoms on the share ({atoms}); choose one with --atom")
+
+
+def write_species_map(path: str, *, element: str, atom_dir: str, atom_file: str,
+                      departure_dir: str, departure_file: str) -> str:
+    """Write a species map with ``element`` as the only NLTE species.
+
+    The ASCII workflow replaces the departure entry per star, so ``departure_file``
+    only has to exist (any of the fetched files). Other species stay LTE: a map
+    that lists a second NLTE species would need a departure file for it as well.
+    """
+    from nlte_ascii_departures import PERIODIC_TABLE  # local: keep the module import-light
+
+    z = PERIODIC_TABLE[element.lower()]
+    text = (
+        "# This file controls which species are treated in LTE/NLTE\n"
+        f"# Written by scripts/fetch_nlte_departures.py: {element} in NLTE, every other species LTE.\n"
+        "# each line: atomic number / name / (n)lte / model atom / departure file / binary|ascii\n"
+        "#\n"
+        "# path for model atom files     ! don't change this line !\n"
+        f"{os.path.join(os.path.abspath(atom_dir), '')}\n"
+        "#\n"
+        "# path for departure files      ! don't change this line !\n"
+        f"{os.path.join(os.path.abspath(departure_dir), '')}\n"
+        "#\n"
+        "# atomic (N)LTE setup\n"
+        f"{z}\t'{element}'\t'nlte'\t'{atom_file}'\t'{departure_file}'\t'ascii'\n"
+    )
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".part"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+    return path
+
+
+def config_snippet(element: str, departure_dir: str, species_map: Optional[str]) -> str:
+    ascii_block = {
+        "directory": departure_dir, "species": element,
+        "abundance_column": "feh" if element == "Fe" else element.lower(),
+        "abundance_scale": "relative", "match": "nearest",
+    }
+    lines = ['"nlte_ascii_departures": ' + json.dumps(ascii_block)]
+    if species_map:
+        lines.append('"turbospectrum": {"overrides": {"nlte": ' + json.dumps(
+            {"enabled": True, "nlte_info_file": species_map}) + "}}")
+    return "\n".join(lines)
 
 
 def download_small(url: str, dest: str) -> None:
@@ -335,6 +409,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--grid", help="Grid source: local .bin/.bin.zip path or URL (default: Keeper share)")
     ap.add_argument("--aux", help="Auxiliary model index (default: download from Keeper next to --out)")
     ap.add_argument("--out", help="Output directory (default: input_files/nlte_data/ascii/<El>)")
+    ap.add_argument("--atom", help="Model atom file name, when the share has several for the element")
+    ap.add_argument("--atom-dir", help="Where the model atom goes (default: DATA/ATOM if it already holds it, "
+                                       "else input_files/nlte_data/model_atoms)")
+    ap.add_argument("--species-map", help="Species map to write (default: "
+                                          "input_files/nlte_data/species_maps/SPECIES_LTE_NLTE_<El>.dat)")
+    ap.add_argument("--no-atom", action="store_true",
+                    help="Fetch departures only: no model atom download, no species map")
     ap.add_argument("--overwrite", action="store_true", help="Rewrite files that already exist")
     ap.add_argument("--dry-run", action="store_true", help="List the selection and stream size, write nothing")
     # Let "--feh -1.5:0.5" work: argparse would otherwise read "-1.5:0.5" as an option.
@@ -348,8 +429,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_dir = os.path.abspath(args.out or os.path.join(REPO_ROOT, "input_files", "nlte_data", "ascii", element))
 
     grid_source, aux_path = args.grid, args.aux
+    listing: Optional[List[dict]] = None
     if grid_source is None or aux_path is None:
-        grid_name, aux_name = pick_marcs_files(keeper_listing(element))
+        listing = keeper_listing(element)
+        grid_name, aux_name = pick_marcs_files(listing)
         if grid_source is None:
             grid_source = keeper_file_url(element, grid_name)
             print(f"grid: {grid_name} (Keeper, streamed)")
@@ -381,6 +464,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     written = extract(grid_source, selected, out_dir, skip_existing=not args.overwrite)
     print(f"wrote {written} file(s); {len(selected)} departure files in {out_dir}")
+
+    species_map = None
+    if not args.no_atom:
+        shipped = os.path.join(REPO_ROOT, "DATA", "ATOM")
+        downloaded = os.path.join(REPO_ROOT, "input_files", "nlte_data", "model_atoms")
+        local_dirs = [args.atom_dir] if args.atom_dir else [shipped, downloaded]
+        if args.atom and any(os.path.isfile(os.path.join(d, args.atom)) for d in local_dirs):
+            atom_name = args.atom  # already on disk: no need to ask the share
+        else:
+            atom_name = pick_model_atom(listing if listing is not None else keeper_listing(element), args.atom)
+        atom_dir = os.path.abspath(next(
+            (d for d in local_dirs if os.path.isfile(os.path.join(d, atom_name))), local_dirs[-1]))
+        atom_path = os.path.join(atom_dir, atom_name)
+        if not os.path.isfile(atom_path):
+            print(f"downloading model atom {atom_name} -> {atom_path}")
+            download_small(keeper_file_url(element, atom_name), atom_path)
+        species_map = write_species_map(
+            os.path.abspath(args.species_map or os.path.join(
+                REPO_ROOT, "input_files", "nlte_data", "species_maps", f"SPECIES_LTE_NLTE_{element}.dat")),
+            element=element, atom_dir=atom_dir, atom_file=atom_name,
+            departure_dir=out_dir, departure_file=output_name(selected[0]),
+        )
+        print(f"species map ({element} NLTE, all else LTE): {species_map}")
+
+    print("\nAdd to your pipeline config (plus grid.synthesis.calculation_mode = \"NLTE\"):")
+    print(config_snippet(element, out_dir, species_map))
+    if element != "Fe":
+        print(f"(the grid needs a [{element}/Fe] column named \"{element.lower()}\", e.g. in grid.abundances; "
+              f"departures exist only at the abundances in the index, \"match\": \"nearest\" picks the closest)")
     return 0
 
 

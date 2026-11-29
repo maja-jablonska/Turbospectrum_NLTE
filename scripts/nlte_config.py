@@ -4,11 +4,12 @@ The pipeline supports two NLTE workflows, and this module gives them one mental
 model so callers (``pipeline_from_config.py`` and ``synthesize_regular_grid.py``)
 behave identically:
 
-* **Binary departure grids** — downloaded via ``scripts/download_data.sh
-  --nlte-atoms`` into ``input_files/nlte_data/`` and selected through an
-  ``nlte_info_file`` (defaults to ``DATA/SPECIES_LTE_NLTE.dat``).
-* **ASCII per-abundance departures** — configured through an
-  ``nlte_ascii_departures`` block.
+* **Binary departure files** — one file per species named in an
+  ``nlte_info_file`` (defaults to ``DATA/SPECIES_LTE_NLTE.dat``), the same for
+  every star; only right for a single-atmosphere run.
+* **ASCII per-model departures** — configured through an
+  ``nlte_ascii_departures`` block and picked per star; what
+  ``scripts/fetch_nlte_departures.py`` produces, and the one to use for grids.
 
 The **single switch** is the grid's ``calculation_mode`` (``LTE``/``NLTE``):
 when it is ``NLTE`` the synthesis config's ``nlte.enabled`` is turned on
@@ -24,10 +25,10 @@ from typing import Any, Callable, Dict, Mapping
 
 # Shown whenever NLTE inputs are missing, so the user knows the exact next step.
 NLTE_DOWNLOAD_HINT = (
-    "Download NLTE data with:\n"
-    "    ./scripts/download_data.sh --nlte-atoms all\n"
-    "Model atoms + binary departure grids land under input_files/nlte_data/; "
-    "the LTE/NLTE species map is DATA/SPECIES_LTE_NLTE.dat."
+    "Fetch NLTE departures for the MARCS models your grid uses with e.g.:\n"
+    "    python3 scripts/fetch_nlte_departures.py Fe --teff 4500:6500 --logg 3.5:5 --feh=-2:0.5 --turb 02\n"
+    "and point an nlte_ascii_departures block at input_files/nlte_data/ascii/<El>. For elements other "
+    "than Fe it also writes the species map to use (README, NLTE Quickstart)."
 )
 
 
@@ -167,13 +168,12 @@ def preflight_nlte(
                 if not os.path.isdir(path_model):
                     problems.append(
                         f"Model-atom path referenced by {name} does not exist: {path_model} "
-                        "(the shipped file points at an HPC path; update it to your local "
-                        "input_files/nlte_data/model_atoms)."
+                        "(update the path header to where your model atoms are)."
                     )
                 if not os.path.isdir(path_depart):
                     problems.append(
                         f"Departure path referenced by {name} does not exist: {path_depart} "
-                        "(update it to your local input_files/nlte_data/departure_grids)."
+                        "(update the path header to where your departure files are)."
                     )
                 for entry in active:
                     atom = os.path.join(path_model, str(entry.model_atom_file))

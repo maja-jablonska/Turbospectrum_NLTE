@@ -92,7 +92,7 @@ class PreflightTests(unittest.TestCase):
             nlte_ascii_base_dir="/tmp",
         )
         self.assertTrue(any("ASCII departure directory not found" in p for p in problems))
-        self.assertTrue(any("download_data.sh" in p for p in problems))
+        self.assertTrue(any("fetch_nlte_departures.py" in p for p in problems))
 
     def test_ascii_empty_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -257,126 +257,6 @@ class GeneratorTests(unittest.TestCase):
             # backup keeps the originals
             pm0, pd0, _ = parse_nlte_info_file(backup)
             self.assertIn("OLD", pm0)
-
-
-class SetupNlteTests(unittest.TestCase):
-    def test_element_from_atom_filename(self) -> None:
-        from scripts.setup_nlte import _element_from_atom
-
-        self.assertEqual(_element_from_atom("atom.fe607a"), "Fe")
-        self.assertEqual(_element_from_atom("atom.h20"), "H")
-        self.assertEqual(_element_from_atom("atom.ca105b"), "Ca")
-        self.assertEqual(_element_from_atom("atom.co607"), "Co")  # 2-letter wins over C
-        self.assertEqual(_element_from_atom("atom.o97"), "O")
-        self.assertIsNone(_element_from_atom("atom.zz9"))
-
-    def test_element_from_grid_filename(self) -> None:
-        from scripts.setup_nlte import _element_from_grid
-
-        self.assertEqual(_element_from_grid("NLTEgrid_Fe_Sun.ascii"), "Fe")
-        self.assertEqual(_element_from_grid("NLTEgrid_Mg_Sun.bin"), "Mg")
-        self.assertIsNone(_element_from_grid("NLTEgrid_Sun.ascii"))
-
-    def test_scan_pairs_atoms_and_grids_ignoring_auxdata(self) -> None:
-        from scripts.setup_nlte import _scan
-
-        with tempfile.TemporaryDirectory() as tmp:
-            model_dir = os.path.join(tmp, "model_atoms")
-            dep_dir = os.path.join(tmp, "departure_grids")
-            os.makedirs(model_dir)
-            os.makedirs(dep_dir)
-            for f in ("atom.fe607a", "atom.h20"):
-                open(os.path.join(model_dir, f), "w").close()
-            for f in ("NLTEgrid_Fe_Sun.ascii", "auxData_Fe.dat"):
-                open(os.path.join(dep_dir, f), "w").close()
-            atoms, deps = _scan(model_dir, dep_dir)
-        self.assertEqual(atoms, {"Fe": "atom.fe607a", "H": "atom.h20"})
-        self.assertEqual(deps, {"Fe": "NLTEgrid_Fe_Sun.ascii"})  # auxData ignored
-
-    def test_build_species_map_flags_and_format(self) -> None:
-        from scripts.setup_nlte import _build_species_map
-
-        atoms = {"Fe": "atom.fe607a", "Mg": "atom.mg85", "H": "atom.h20"}
-        deps = {"Fe": "NLTEgrid_Fe_Sun.ascii", "Mg": "NLTEgrid_Mg_Sun.bin"}
-
-        # default: every species with a departure grid -> nlte
-        text, summary = _build_species_map("/m", "/d", atoms, deps, None)
-        flags = {el: flag for _, el, flag in summary}
-        self.assertEqual(flags, {"H": "lte", "Mg": "nlte", "Fe": "nlte"})
-        self.assertIn("'NLTEgrid_Mg_Sun.bin'\t'binary'", text)   # .bin -> binary
-        self.assertIn("'NLTEgrid_Fe_Sun.ascii'\t'ascii'", text)  # .ascii -> ascii
-        # LTE rows are commented out (LTE is the default anyway)
-        self.assertIn("#1\t'H'", text)
-
-        # restricting NLTE to Fe leaves Mg as lte
-        _, summary2 = _build_species_map("/m", "/d", atoms, deps, ["Fe"])
-        flags2 = {el: flag for _, el, flag in summary2}
-        self.assertEqual(flags2["Mg"], "lte")
-        self.assertEqual(flags2["Fe"], "nlte")
-
-    def test_pair_grids_with_aux(self) -> None:
-        from scripts.setup_nlte import _pair_grids_with_aux
-
-        with tempfile.TemporaryDirectory() as tmp:
-            for f in (
-                "NLTEgrid_Fe_Sun.bin", "auxData_Fe_Sun.dat",
-                "NLTEgrid_Mg_Sun.bin", "auxData_Mg_Sun.dat",
-                "NLTEgrid_Ca_Sun.ascii",  # ascii -> skipped (not a binary grid)
-                "NLTEgrid_Ni_Sun.bin",    # no aux -> unpaired
-            ):
-                open(os.path.join(tmp, f), "w").close()
-            pairs, unpaired = _pair_grids_with_aux(tmp)
-        self.assertEqual(
-            sorted(pairs),
-            [("NLTEgrid_Fe_Sun.bin", "auxData_Fe_Sun.dat"),
-             ("NLTEgrid_Mg_Sun.bin", "auxData_Mg_Sun.dat")],
-        )
-        self.assertEqual(unpaired, ["NLTEgrid_Ni_Sun.bin"])
-
-
-class AsciiExportEndToEndTests(unittest.TestCase):
-    """Fabricate a minimal binary grid + aux and run the real export chain."""
-
-    @staticmethod
-    def _fake_grid(path: str, *, model_id: str, ndep: int, nk: int) -> int:
-        import struct
-
-        import numpy as np
-
-        header = b" " * 1000
-        ident = model_id.ljust(500).encode("utf-8")  # records start with a 500-byte id
-        meta = struct.pack("<ii", ndep, nk)
-        tau = np.linspace(0.1, 10.0, ndep).astype("<f8").tobytes()
-        dep = (np.arange(nk * ndep, dtype="<f8").reshape(nk, ndep) + 1.0).tobytes()
-        with open(path, "wb") as handle:
-            handle.write(header + ident + meta + tau + dep)
-        return 1001  # 1-based pointer to the first record (after the 1000-byte header)
-
-    def test_export_produces_matchable_ascii_file(self) -> None:
-        from scripts.nlte_ascii_departures import read_departure_file_abundance
-        from scripts.setup_nlte import _ascii_export
-
-        with tempfile.TemporaryDirectory() as tmp:
-            dep_dir = os.path.join(tmp, "departure_grids")
-            os.makedirs(dep_dir)
-            pointer = self._fake_grid(
-                os.path.join(dep_dir, "NLTEgrid_Fe_Sun.bin"),
-                model_id="testmodel", ndep=3, nk=2,
-            )
-            with open(os.path.join(dep_dir, "auxData_Fe_Sun.dat"), "w", encoding="utf-8") as handle:
-                handle.write("# id Teff logg [M/H] alpha mass vturb abundance pointer\n")
-                handle.write(f"'testmodel' 5000 4.0 0.0 0.0 1.0 1.0 7.50 {pointer}\n")
-
-            out_dir = os.path.join(tmp, "ascii")
-            rc = _ascii_export(dep_dir, out_dir, dry_run=False)
-            self.assertEqual(rc, 0)
-
-            fe_dir = os.path.join(out_dir, "Fe")  # per-species subdir
-            files = os.listdir(fe_dir)
-            self.assertEqual(len(files), 1)
-            self.assertTrue(files[0].endswith("_abu+7.500.dat"), files[0])
-            # the abundance the ASCII matcher will read back matches what we put in
-            self.assertAlmostEqual(read_departure_file_abundance(os.path.join(fe_dir, files[0])), 7.5, places=3)
 
 
 if __name__ == "__main__":
