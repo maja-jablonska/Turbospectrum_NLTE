@@ -4,5 +4,6 @@ numpy>=1.24
 zarr>=2.16
 numcodecs
 pyyaml
-polars
 pyarrow
+zstandard        # zstd-compressed grid CSVs (the default grid.io.csv_compression)
+polars>=0.20      # with_row_index

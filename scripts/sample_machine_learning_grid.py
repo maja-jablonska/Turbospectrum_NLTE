@@ -179,7 +179,7 @@ def _write_index_parquet(
     logger: logging.Logger,
 ) -> None:
     expected_columns = ["row_index", *df.columns]
-    new_index_df = df.with_row_count("row_index", offset=existing_rows).select(expected_columns)
+    new_index_df = df.with_row_index("row_index", offset=existing_rows).select(expected_columns)
 
     final_index_df = new_index_df
     if resume and existing_rows > 0:
@@ -187,7 +187,7 @@ def _write_index_parquet(
             existing_index_df = pl.read_parquet(index_parquet_path)
             existing_cols = existing_index_df.columns
             if "row_index" not in existing_cols and set(existing_cols) == set(df.columns):
-                existing_index_df = existing_index_df.with_row_count("row_index", offset=0)
+                existing_index_df = existing_index_df.with_row_index("row_index", offset=0)
                 existing_cols = existing_index_df.columns
 
             if existing_index_df.height == existing_rows and set(existing_cols) == set(expected_columns):
