@@ -43,7 +43,7 @@ python scripts/pipeline_from_config.py --config configs/pipeline/config_quicksta
 That synthesizes 8 spectra over 8500-8570 A into `runs/quickstart/outputs/zarr/synthesized_spectra.zarr`.
 For a real grid, copy `config_pipeline.example.json` and follow the [Setup Guide](#setup-guide).
 
-**Tutorials:** [`notebooks/tutorials/`](notebooks/tutorials/) has executed notebooks. *Your first grid* covers sampling, output, line-list coverage and why to interpolate atmospheres. *From grid to emulator* covers checks, ML layout, JAX dataloaders and training a small MLP.
+**Tutorials:** [`notebooks/tutorials/`](notebooks/tutorials/) has executed notebooks. *Your first grid* covers sampling, output, line-list coverage and why to interpolate atmospheres. *From grid to emulator* covers checks, ML layout, JAX dataloaders and training a small MLP. *NLTE spectra* covers fetching departure coefficients and LTE vs NLTE on the same grid.
 
 ```python
 import zarr
@@ -153,19 +153,35 @@ Load one spectrum by parameters with `scripts/lazy_spectrum_loader.py`, or strea
 
 NLTE is a **single switch**: set `grid.synthesis.calculation_mode: "NLTE"` and the pipeline turns on `nlte.enabled` and defaults the species map (`DATA/SPECIES_LTE_NLTE.dat`) for you — you no longer keep two flags in sync.
 
-You don't have to download data or hand-write any of this. The fast path:
+**Recommended path (verified end to end in [Tutorial 3](notebooks/tutorials/03_nlte_grid.ipynb)):** fetch departure
+coefficients for only the MARCS models your grid uses, then point an `nlte_ascii_departures` block at them.
 
 ```bash
-# 1. Download the NLTE data AND generate a matching DATA/SPECIES_LTE_NLTE.dat
-#    (the shipped one points at DATA/ATOM and DATA/DEP; this writes one for YOUR machine,
-#     backing up any existing file). Restrict NLTE species with --nlte Fe Mg ...
-python3 scripts/setup_nlte.py
+# 1. Departures for your parameter box: streams the element's grid once, keeps only the selected models
+#    (Fe example: ~1.6 GB streamed, ~30 MB written; the full Fe grid is 4.2 GB, Ti's is 27 GB zipped)
+python3 scripts/fetch_nlte_departures.py Fe --teff 4500:6500 --logg 2:5 --feh=-2:0.5 --turb 02 --dry-run
+python3 scripts/fetch_nlte_departures.py Fe --teff 4500:6500 --logg 2:5 --feh=-2:0.5 --turb 02
 
-# 2. Generate a ready-to-run pipeline config (runs the preflight for you)
+# 2. In your pipeline config: grid.synthesis.calculation_mode = "NLTE", plus
+#    "nlte_ascii_departures": {"directory": "input_files/nlte_data/ascii/Fe", "species": "Fe",
+#                              "abundance_column": "feh", "abundance_scale": "relative", "match": "nearest"}
+#    The Fe model atom and species map ship in DATA/. NLTE grids sit on MARCS nodes
+#    (atmosphere interpolation is not supported with NLTE).
+
+# 3. Check, then run
+python3 scripts/validate_nlte_config.py --config configs/pipeline/my_nlte.json
+python3 scripts/pipeline_from_config.py --config configs/pipeline/my_nlte.json
+```
+
+> **Download size warning:** `setup_nlte.py` and `download_data.sh --nlte-atoms` download the *full* departure
+> grids of *every* element on the share, whatever elements you list (tens to hundreds of GB), and leave them
+> zipped. Prefer `fetch_nlte_departures.py` unless you really need whole grids.
+
+The older all-in-one path:
+
+```bash
+python3 scripts/setup_nlte.py                    # downloads everything, writes DATA/SPECIES_LTE_NLTE.dat
 python3 scripts/init_nlte_config.py --output configs/pipeline/config_nlte.json
-#    --workflow ascii --ascii-dir <dir>  for ASCII per-abundance departures instead
-
-# 3. Run (the same preflight runs automatically before synthesis)
 python3 scripts/pipeline_from_config.py --config configs/pipeline/config_nlte.json
 ```
 
