@@ -66,9 +66,9 @@ python3 scripts/resolve_shard_layout.py --zarr-path ... --shard-count N
 ### Data download
 
 ```bash
-./scripts/download_data.sh --all           # atmospheres + NLTE + linelists
+./scripts/download_data.sh --all           # atmospheres + linelists
 ./scripts/download_data.sh --atmospheres MARCS
-./scripts/download_data.sh --nlte-atoms all
+./scripts/download_data.sh --nlte-atoms Fe Mg   # whole grids; prefer scripts/fetch_nlte_departures.py
 ./scripts/download_data.sh --linelists
 ```
 

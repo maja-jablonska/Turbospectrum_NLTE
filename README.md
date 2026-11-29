@@ -99,7 +99,7 @@ The model-atmosphere interpolator builds with `make -C interpolator` (needed for
 Model atmospheres, line lists, and (optionally) NLTE data:
 
 ```bash
-./scripts/download_data.sh --all         # or pick parts: --atmospheres MARCS / --linelists / --nlte-atoms all
+./scripts/download_data.sh --all         # atmospheres + line lists; or pick parts: --atmospheres MARCS / --linelists
 ```
 
 See [Downloading Data](#downloading-data) for all options. Files land under `input_files/` and `DATA/`.
@@ -173,35 +173,31 @@ python3 scripts/validate_nlte_config.py --config configs/pipeline/my_nlte.json
 python3 scripts/pipeline_from_config.py --config configs/pipeline/my_nlte.json
 ```
 
-> **Download size warning:** `setup_nlte.py` and `download_data.sh --nlte-atoms` download the *full* departure
-> grids of *every* element on the share, whatever elements you list (tens to hundreds of GB), and leave them
-> zipped. Prefer `fetch_nlte_departures.py` unless you really need whole grids.
-
-The older all-in-one path:
+Several elements at once (each gets its own departure directory and species map; one element is NLTE per run):
 
 ```bash
-python3 scripts/setup_nlte.py                    # downloads everything, writes DATA/SPECIES_LTE_NLTE.dat
-python3 scripts/init_nlte_config.py --output configs/pipeline/config_nlte.json
-python3 scripts/pipeline_from_config.py --config configs/pipeline/config_nlte.json
+python3 scripts/setup_nlte.py Fe Mg Ca --teff 4500:6500 --logg 3.5:5 --feh=-2:0.5 --turb 02
 ```
 
-Prefer to do it by hand? Copy the annotated template `configs/pipeline/config_nlte_minimal.example.json`, point the two path headers in `DATA/SPECIES_LTE_NLTE.dat` at your downloaded `input_files/nlte_data/{model_atoms,departure_grids}`, then check it before a long run:
+For elements other than Fe the script also downloads the model atom and writes
+`input_files/nlte_data/species_maps/SPECIES_LTE_NLTE_<El>.dat`. It prints the `nlte_info_file` line to add, and the
+grid needs a `[X/Fe]` column named after the element (e.g. `mg` in `grid.abundances`).
 
-```bash
-./scripts/download_data.sh --nlte-atoms all
-python3 scripts/validate_nlte_config.py --config configs/pipeline/config_nlte_minimal.json
-```
+Two more things are handled for you:
 
-Two NLTE workflows share this one mental model:
+- **Depth-scale mismatches.** Some published departure files were computed on a slightly different version of the
+  MARCS model they are named after: log τ₅₀₀₀ differs by a few 10⁻⁴ dex at some depths, which `bsyn` rejects
+  ("tau scales differ in model atmos and in departure coefficient file"). Within `turbospectrum.nlte.tau_tolerance_dex`
+  (default 0.001 dex) the pipeline relabels the depth column of a cached copy with the model's τ and logs a warning;
+  beyond it the row fails with the size of the mismatch. Set it to 0 to keep `bsyn`'s strict check.
+- **Whole grids.** If you need complete grids (e.g. to serve many projects), `./scripts/download_data.sh --nlte-atoms Fe Mg`
+  downloads only the listed elements' 1D MARCS grid, index and model atom (2-27 GB per element, kept zipped; the
+  sizes are printed first), and `setup_nlte.py ... --grid-dir input_files/nlte_data/departure_grids` then extracts
+  your box from them without streaming.
 
-- **Binary departure grids** (the default) — selected via the `nlte_info_file` species map; what `--nlte-atoms` downloads and what `setup_nlte.py` configures.
-- **ASCII per-abundance departures** — built by *exporting* the binary grids to per-model ASCII files (the `_abu±X.XXX` files keyed by abundance), then pointed at by an `nlte_ascii_departures` block (top level or under `grid`). Generate them in the same step:
-
-  ```bash
-  python3 scripts/setup_nlte.py --ascii-export   # also writes per-species dirs under DATA/DEP/nlte_departures_ascii/<El>/
-  ```
-
-  Point the config at the per-species directory (e.g. `…/Fe`); see `config_regular_grid_nlte_fe.example.json`. The export tool itself is `scripts/export_nlte_grid_ascii.py` if you need to run it standalone.
+About the species map's `'binary'` entries: Turbospectrum's own NLTE switch reads *one* departure file per species,
+the same for every star, which is only right for a single-atmosphere run. For grids use the per-star ASCII workflow
+above (`nlte_ascii_departures`), which is what every example and tutorial in this repo does.
 
 The pre-synthesis preflight runs in `pipeline_from_config.py`; bypass it with `--skip-nlte-preflight`.
 
@@ -234,10 +230,9 @@ Then, run the script with one of the following options:
     ./scripts/download_data.sh --atmospheres STAGGER
     ```
 
-*   **Download NLTE data:**
+*   **Download whole NLTE grids** (2-27 GB per element; for a grid of spectra `scripts/fetch_nlte_departures.py` is usually all you need):
     ```bash
-    # Download all NLTE data
-    ./scripts/download_data.sh --nlte-atoms all
+    ./scripts/download_data.sh --nlte-atoms Fe Mg     # or 'all'; NLTE_INCLUDE_3D=true adds the STAGGER grids
     ```
 
 *   **Download line lists:**
@@ -387,6 +382,22 @@ Override or silence the check from the config:
 "warn_outside_marcs_bounds": false,
 "marcs_bounds": { "teff": {"min": 3000, "max": 7500} }
 ```
+
+#### Limiting the nearest-atmosphere snap
+
+Inside the envelope the MARCS grid still has holes (missing or unconverged models, e.g. no 6500 K, log g 2.0,
+[Fe/H] 0.0 model at t02). In `nearest` mode such a star is silently synthesised on the closest model that does exist,
+which can sit at another metallicity. Each row records the atmosphere actually used (`marcs_teff`, `marcs_logg`,
+`marcs_fe_h`), and the merge prints how many rows are offset and by how much (also stored as the
+`atmosphere_snap_summary` attr). To reject such rows instead, cap the offset per axis:
+
+```json
+"turbospectrum": { "model_atmosphere": { "max_snap": { "teff": 125, "logg": 0.25, "feh": 0.125 } } }
+```
+
+Rows beyond the cap fail with the offending axis in the message and are dropped and reported by the merge
+(`dropped_global_index`). `{"teff": 0, "logg": 0, "feh": 0}` demands an exact MARCS node, which is what an NLTE grid
+on MARCS nodes wants. `max_snap` does not apply to `selection: "interpolate"`, where the atmosphere sits at the request.
 
 `marcs_bounds` overrides only the axes you list (e.g. to match a sub-grid you actually have on disk); unlisted axes keep their defaults.
 
