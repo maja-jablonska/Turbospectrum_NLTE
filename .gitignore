@@ -90,3 +90,19 @@ COM/contopac/*
 # Credentials (never commit)
 .env
 *.env
+
+# Personal research notebooks / scratch data kept out of the public tree
+/*.ipynb
+/*.csv
+/*.txt
+!/requirements*.txt
+/*.json
+/*.list
+/*.dat
+/modele.sm
+/config_log*/
+/config_test*/
+/notebooks/*
+!/notebooks/examples/
+.understand-anything/
+!/examples/gadi/*.pbs
