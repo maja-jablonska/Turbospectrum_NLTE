@@ -1,15 +1,15 @@
 cff-version: 1.2.0
 message: >-
   If you use this software, please cite it as below, together with the
-  Turbospectrum references listed under "references".
+  Turbospectrum references listed under "references". This repository is a
+  pipeline around Turbospectrum (Bertrand Plez et al.), which it includes;
+  the Fortran code and its NLTE implementation are credited in the references.
 title: "Turbospectrum NLTE + ML grid pipeline"
 type: software
 authors:
   - family-names: Jablonska
     given-names: Maja
-  - family-names: Plez
-    given-names: Bertrand
-    affiliation: "LUPM, Université de Montpellier"
+version: 1.0.0
 license: GPL-3.0
 repository-code: "https://github.com/maja-jablonska/Turbospectrum_NLTE"
 keywords:
