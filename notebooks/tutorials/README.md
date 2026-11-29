@@ -4,8 +4,8 @@ Executed notebooks. Every output and figure shown was produced by the code above
 
 | notebook | what you learn | runtime |
 |---|---|---|
-| [01_first_grid.ipynb](01_first_grid.ipynb) | Config anatomy, Latin-hypercube vs regular grids, line-list coverage, what's in the output Zarr store, nearest vs interpolated MARCS atmospheres, fetching one spectrum | ~2 min |
-| [02_grid_to_emulator.ipynb](02_grid_to_emulator.ipynb) | Generating a training grid, checking it, converting to the ML layout, JAX dataloaders, training and testing a small MLP emulator | ~7 min |
+| [01_first_grid.ipynb](01_first_grid.ipynb) | Config anatomy, Latin-hypercube vs regular grids, line lists (`"auto"`, hydrogen), what's in the output Zarr store, nearest vs interpolated MARCS atmospheres, fetching one spectrum | ~3 min |
+| [02_grid_to_emulator.ipynb](02_grid_to_emulator.ipynb) | Generating a training grid, checking it, converting to the ML layout, JAX dataloaders, training and testing a small MLP emulator | ~12 min |
 | [03_nlte_grid.ipynb](03_nlte_grid.ipynb) | Fetching Fe departure coefficients for just your models, what departure coefficients show, LTE vs NLTE on the same grid, Fe I vs Fe II line changes, checks for moved stars and mismatched departure files | ~10 min (first run) |
 
 ## Setup (once, from the repository root)
