@@ -1,0 +1,21 @@
+# Tutorials
+
+Executed notebooks. Every output and figure shown was produced by the code above it, on a laptop.
+
+| notebook | what you learn | runtime |
+|---|---|---|
+| [01_first_grid.ipynb](01_first_grid.ipynb) | Config anatomy, Latin-hypercube vs regular grids, line-list coverage, what's in the output Zarr store, nearest vs interpolated MARCS atmospheres, fetching one spectrum | ~2 min |
+| [02_grid_to_emulator.ipynb](02_grid_to_emulator.ipynb) | Generating a training grid, checking it, converting to the ML layout, JAX dataloaders, training and testing a small MLP emulator | ~7 min |
+
+## Setup (once, from the repository root)
+
+```bash
+python -m pip install -r requirements-dev.txt matplotlib jupyter "jax[cpu]"
+make -C exec-gf all           # Turbospectrum (needs gfortran)
+make -C interpolator          # MARCS model interpolator
+./scripts/download_data.sh --atmospheres MARCS --linelists
+jupyter lab notebooks/tutorials/
+```
+
+The notebooks write their runs to `runs/tutorial01/` and `runs/tutorial02/` (gitignored). Delete those folders
+to start fresh.

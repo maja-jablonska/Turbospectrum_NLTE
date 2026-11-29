@@ -35,12 +35,15 @@ scope. The Python wrapper (`scripts/`, `configs/`, `tests/`) is by Maja Jablonsk
 git clone https://github.com/maja-jablonska/Turbospectrum_NLTE.git && cd Turbospectrum_NLTE
 python -m pip install -r requirements-dev.txt     # Python >= 3.10
 make -C exec-gf all                               # needs gfortran; builds babsma_lu, bsyn_lu
+make -C interpolator                              # MARCS interpolator (for atmosphere interpolation)
 ./scripts/download_data.sh --atmospheres MARCS --linelists
 python scripts/pipeline_from_config.py --config configs/pipeline/config_quickstart.example.json
 ```
 
 That synthesizes 8 spectra over 8500-8570 A into `runs/quickstart/outputs/zarr/synthesized_spectra.zarr`.
 For a real grid, copy `config_pipeline.example.json` and follow the [Setup Guide](#setup-guide).
+
+**Tutorials:** [`notebooks/tutorials/`](notebooks/tutorials/) has executed notebooks. *Your first grid* covers sampling, output, line-list coverage and why to interpolate atmospheres. *From grid to emulator* covers checks, ML layout, JAX dataloaders and training a small MLP.
 
 ```python
 import zarr
@@ -89,7 +92,7 @@ cd exec-gf && make all        # builds babsma_lu and bsyn_lu in exec-gf/
 # Intel alternatives: exec-intel (ifort) or exec-ifx (ifx)
 ```
 
-The model-atmosphere interpolator builds separately — see `interpolator/readme`.
+The model-atmosphere interpolator builds with `make -C interpolator` (needed for `model_atmosphere.selection: "interpolate"`). See `interpolator/readme` for the other interpolators.
 
 ### 2. Download input data
 
