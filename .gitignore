@@ -104,5 +104,12 @@ COM/contopac/*
 /config_test*/
 /notebooks/*
 !/notebooks/examples/
+!/notebooks/tutorials/
 .understand-anything/
 !/examples/gadi/*.pbs
+
+# Interpolator binaries are built per machine: make -C interpolator
+/interpolator/interpol_modeles
+/interpolator/interpol_modeles_nlte
+/interpolator/interpol_multi
+/interpolator/interpol_multi_nlte
