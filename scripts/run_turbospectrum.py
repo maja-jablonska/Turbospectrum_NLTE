@@ -939,10 +939,17 @@ def resolve_linelist_paths(linelist_path: str, linelist_files: Optional[List[str
                     result.append(os.path.abspath(os.path.join(root_dir, fname)))
         return sorted(result)
 
+    if isinstance(linelist_files, str):
+        linelist_files = [linelist_files]
     for item in (linelist_files or []):
         raw = str(item).strip()
         if not raw:
             continue
+        if raw.lower() == "auto":
+            raise FileNotFoundError(
+                'linelist_files "auto" is expanded by scripts/pipeline_from_config.py (or spectrum_api); '
+                "this entry point needs explicit files (see python3 scripts/linelists.py --range LO HI)"
+            )
 
         candidate = raw if os.path.isabs(raw) else os.path.abspath(os.path.join(base_dir, raw))
         # Only the entry itself is a pattern: the base directory is escaped, because PBS array

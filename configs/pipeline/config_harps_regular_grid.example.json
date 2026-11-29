@@ -61,9 +61,7 @@
     "overrides": {
       "paths": {
         "linelist_path": "../../input_files/linelists",
-        "linelist_files": [
-          "nlte_ges_linelist_jmg6may2025_I_II"
-        ]
+        "linelist_files": "auto"
       },
       "synthesis_parameters": {
         "resolution": 115000.0

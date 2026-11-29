@@ -32,7 +32,7 @@
     "paths": {
       "model_atmosphere_path": "",
       "linelist_path": "input_files/linelists",
-      "linelist_files": ["nlte_ges_linelist_jmg16jan2026_I_II"],
+      "linelist_files": "auto",
       "model_opac_dir": "COM/contopac"
     },
     "synthesis_parameters": {

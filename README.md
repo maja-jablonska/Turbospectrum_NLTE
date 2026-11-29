@@ -115,7 +115,7 @@ cp configs/pipeline/config_pipeline.example.json configs/pipeline/config_pipelin
 | Section | What to set |
 |---|---|
 | `grid` | `sampling` mode (see below), the wavelength window (`synthesis.lam_min/lam_max/lam_step`), `output_mode` (`Flux`/`Intensity`), and the `io` compression block. |
-| `turbospectrum` | `paths.model_atmosphere_path` / `paths.linelist_path` / `paths.linelist_files`, compiler (`gf`/`intel`). For NLTE just set `grid.synthesis.calculation_mode: "NLTE"` (the single switch — see [NLTE Quickstart](#nlte-quickstart)); `nlte.enabled` + the info file are derived. |
+| `turbospectrum` | `paths.model_atmosphere_path`, the line lists (`paths.linelist_files: "auto"`, see [Line lists](#line-lists)), compiler (`gf`/`intel`). For NLTE just set `grid.synthesis.calculation_mode: "NLTE"` (the single switch — see [NLTE Quickstart](#nlte-quickstart)); `nlte.enabled` + the info file are derived. |
 | `outputs` | Just `run_root` — all grid/spectra paths default to `outputs/...` under it. |
 | `runtime` | `workers` (null = auto), `chunk_rows`, optional `scratch`. |
 
@@ -124,6 +124,44 @@ Conventions that keep configs consistent:
 - **Paths**: set `run_root` once; leave output paths to their defaults (`_DEFAULT_OUTPUT_PATHS` in `scripts/pipeline_from_config.py`). Override a single key only when you need to deviate.
 - **Compression**: use the grouped `grid.io` block (`csv_compression`, `csv_compression_level`, `zarr_chunks`, `zarr_compressor`). It is read identically by every grid path; omit it to accept the `zstd` defaults.
 - **Comments**: any key starting with `_` is documentation and is stripped before use.
+
+#### Line lists
+
+```json
+"paths": { "linelist_path": "input_files/linelists", "linelist_files": "auto", "molecules": true }
+```
+
+| key | default | meaning |
+|---|---|---|
+| `linelist_files` | (none) | `"auto"`, or an explicit list of files / globs / directories relative to `linelist_path` |
+| `molecules` | `false` | with `"auto"`: `true` adds every molecular list covering the window, or give name fragments, e.g. `["CH", "CN", "TiO"]` |
+| `hydrogen` | `true` | with `"auto"`: add `DATA/Hlinedata` (or the path given here), the only source of H I lines |
+| `linelist_margin` | `25` | with `"auto"`: Å added on both sides of the window when selecting and trimming |
+
+With `"auto"` the pipeline:
+1. scans `linelist_path` once and caches the result in `linelist_path/.cache/`, or under `run_root/tmp/linelists` if
+   that folder is read-only. Folders named `obsolete*` or `convert*` are skipped;
+2. takes every atomic list that covers `grid.synthesis.lam_min - margin` to `lam_max + margin`. It stops with an
+   error if two of them cover the same wavelengths (for example an old and a new release side by side), because
+   bsyn would count those lines twice;
+3. adds `DATA/Hlinedata`. None of the downloadable atomic lists contains hydrogen, so without it the spectra have no
+   Balmer or Paschen lines;
+4. with `molecules`, extracts each molecular list cut to the window into the cache. They ship zipped, which bsyn
+   cannot read; they are 2.6 GB unpacked, and bsyn reads every line of every list for each star.
+
+The resolved files are written into the run's materialized config and provenance, so a run always records
+exactly which lists it used. With an explicit list the pipeline still checks it and warns when part of the window
+has no atomic lines (naming the file that would cover it) or when there are no hydrogen lines.
+
+See what a directory holds, and what `"auto"` would pick:
+
+```bash
+python3 scripts/linelists.py                       # coverage of every list
+python3 scripts/linelists.py --range 8480 8580     # the selection for a window (add --molecules)
+```
+
+`"auto"` is expanded by `pipeline_from_config.py` and by `spectrum_api.synthesize_spectrum`, where it is also the
+default. Calling `run_turbospectrum.py` directly needs explicit files.
 
 For specialized starting points: regular Cartesian grids → `config_regular_grid.example.json`; minimal NLTE (single switch) → `config_nlte_minimal.example.json`; NLTE Fe with per-abundance ASCII departures → `config_regular_grid_nlte_fe.example.json`; intensity (mu) runs → `config_regular_grid_nlte_fe_intensity.example.json`. The full annotated schema lives in `configs/synthesis/config_sample_comprehensive.json`.
 

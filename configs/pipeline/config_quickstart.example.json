@@ -109,11 +109,11 @@
       "_paths_note": "Inline turbospectrum paths resolve against project_root (the repo root), NOT relative to this file. Leave model_atmosphere_path empty to auto-locate input_files/model_atmospheres/1D/marcs_standard_comp (also handles the nested-extract layout).",
       "model_atmosphere_path": "",
       "linelist_path": "input_files/linelists",
-      "linelist_files": [
-        "nlte_only_ges_linelist_4sep2026.txt"
-      ],
+      "linelist_files": "auto",
+      "_linelist_note": "\"auto\" = the atomic lists in linelist_path covering grid.synthesis.lam_min..lam_max, plus DATA/Hlinedata (hydrogen lines; \"hydrogen\": false to leave out). \"molecules\": true adds the molecular lists, trimmed to the window (or a list of names, e.g. [\"CH\", \"CN\"]). See python3 scripts/linelists.py --range LO HI.",
+      "molecules": false,
       "model_opac_dir": "COM/contopac",
-      "_note": "model_atmosphere_path empty = auto-detect input_files/model_atmospheres/1D/marcs_standard_comp (as downloaded). Atomic lines only, to keep the quickstart fast; add the molecules-420-920nm/*.bsyn lists (unzipped) for production."
+      "_note": "model_atmosphere_path empty = auto-detect input_files/model_atmospheres/1D/marcs_standard_comp (as downloaded). Atomic and hydrogen lines only, to keep the quickstart fast; set molecules to true for production."
     },
     "synthesis_parameters": {
       "output_mode": "Flux",

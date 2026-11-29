@@ -13,6 +13,7 @@ import re
 import shutil
 import sys
 import tempfile
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Sequence
 
@@ -194,7 +195,19 @@ def synthesize_spectrum(
         model_atmosphere_path or _default_model_atmosphere_path(project_root)
     )
     linelist_path = os.path.abspath(linelist_path or _default_linelist_path(project_root))
-    linelist_files = list(linelist_files or ["nlte_ges_linelist_jmg6may2025_I_II"])
+    if not linelist_files or (isinstance(linelist_files, str) and linelist_files.strip().lower() == "auto") \
+            or (len(linelist_files) == 1 and str(linelist_files[0]).strip().lower() == "auto"):
+        # Default: the atomic lists in linelist_path that cover lambda_min..lambda_max.
+        import linelists as _ll  # type: ignore  # scripts/ is on sys.path (above)
+        linelist_files, _notes = _ll.resolve_auto(
+            linelist_path, float(lambda_min), float(lambda_max),
+            cache_dir=_ll.cache_dir_for(linelist_path, os.path.join(tempfile.gettempdir(), "turbo_linelist_cache")),
+            hydrogen=os.path.join(project_root, "DATA", "Hlinedata"),
+        )
+        for note in _notes:
+            if note.startswith("no "):
+                warnings.warn(note)
+    linelist_files = list(linelist_files)
 
     if work_dir is None:
         cleanup_dir: Optional[str] = tempfile.mkdtemp(prefix="turbo_api_")
