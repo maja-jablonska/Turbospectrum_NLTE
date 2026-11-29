@@ -176,3 +176,32 @@ class FullModeFailedRowsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             with self.assertRaises(subprocess.CalledProcessError):
                 self._run_full(tmpdir, shard_written=False)
+
+
+class PrivateKeyStrippingTests(unittest.TestCase):
+    """Keys starting with "_" are documentation at every config level (README contract)."""
+
+    def test_nested_note_is_not_a_grid_column(self) -> None:
+        import json
+        import os
+        import sys
+        import tempfile
+
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo, "configs", "pipeline", "config_quickstart.example.json")) as fh:
+            cfg = json.load(fh)
+        self.assertIn("_note", cfg["grid"]["abundances"])  # the shipped example documents inline
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg["outputs"] = {"run_root": os.path.join(tmp, "run")}
+            cfg_path = os.path.join(tmp, "cfg.json")
+            with open(cfg_path, "w") as fh:
+                json.dump(cfg, fh)
+            subprocess.run(
+                [sys.executable, os.path.join(repo, "scripts", "pipeline_from_config.py"),
+                 "--config", cfg_path, "--skip-synthesis"],
+                check=True, cwd=repo, capture_output=True,
+            )
+            with open(os.path.join(tmp, "run", "outputs", "grids", "parameter_grid.csv")) as fh:
+                header = fh.readline().strip().split(",")
+        self.assertIn("a", header)
+        self.assertFalse([c for c in header if c.startswith("_")], header)

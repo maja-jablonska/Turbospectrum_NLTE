@@ -485,7 +485,9 @@ def main() -> None:
 
     cfg_path = os.path.abspath(args.config)
     cfg_dir = os.path.dirname(cfg_path)
-    pipeline_cfg = _load_json(cfg_path)
+    # Keys starting with "_" are documentation at every level (see README); strip them once here so
+    # e.g. grid.abundances._note never becomes a grid column.
+    pipeline_cfg = _strip_private_keys(_load_json(cfg_path))
 
     runtime = dict(pipeline_cfg.get("runtime") or {})
     outputs = _resolve_outputs(pipeline_cfg)
