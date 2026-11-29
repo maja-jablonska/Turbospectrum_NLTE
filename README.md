@@ -33,7 +33,7 @@ scope. The Python wrapper (`scripts/`, `configs/`, `tests/`) is by Maja Jablonsk
 
 ```bash
 git clone https://github.com/maja-jablonska/Turbospectrum_NLTE.git && cd Turbospectrum_NLTE
-python -m pip install -r requirements-dev.txt     # Python >= 3.10
+python -m pip install -r requirements-dev.txt     # Python >= 3.11
 make -C exec-gf all                               # needs gfortran; builds babsma_lu, bsyn_lu
 make -C interpolator                              # MARCS interpolator (for atmosphere interpolation)
 ./scripts/download_data.sh --atmospheres MARCS --linelists
@@ -79,7 +79,7 @@ End-to-end, from a fresh clone to a synthesized spectra store. Each step links t
 ### 0. Prerequisites
 
 - A Fortran compiler: `gfortran` (default), or Intel `ifort` / `ifx`.
-- Python 3.10+ with the pipeline dependencies:
+- Python 3.11+ with the pipeline dependencies:
   ```bash
   python -m pip install -r requirements-dev.txt
   # optional extras: requirements-flax-ml.txt (JAX training stack), astropy/pyvo (survey downloaders)
