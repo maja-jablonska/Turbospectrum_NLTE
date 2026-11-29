@@ -205,3 +205,30 @@ class PrivateKeyStrippingTests(unittest.TestCase):
                 header = fh.readline().strip().split(",")
         self.assertIn("a", header)
         self.assertFalse([c for c in header if c.startswith("_")], header)
+
+
+class SynthesisOverridesTests(unittest.TestCase):
+    """turbospectrum.overrides applies to inline configs as well as to a base config file."""
+
+    def _materialize(self, ts_block):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pipeline_from_config._write_temp_turbospectrum_config(
+                {"turbospectrum": ts_block, "grid": {"synthesis": {"calculation_mode": "NLTE"}}},
+                config_dir=tmp, scratch=tmp)
+            with open(path) as fh:
+                return json.load(fh)
+
+    def test_inline_overrides_are_applied(self) -> None:
+        cfg = self._materialize({"paths": {"linelist_path": "x"},
+                                 "overrides": {"nlte": {"tau_tolerance_dex": 0.0}}})
+        self.assertEqual(cfg["nlte"]["tau_tolerance_dex"], 0.0)
+        self.assertTrue(cfg["nlte"]["enabled"])
+        self.assertEqual(cfg["paths"]["linelist_path"], "x")
+        self.assertNotIn("overrides", cfg)
+
+    def test_inline_nlte_block(self) -> None:
+        cfg = self._materialize({"nlte": {"tau_tolerance_dex": 0.002}})
+        self.assertEqual(cfg["nlte"]["tau_tolerance_dex"], 0.002)

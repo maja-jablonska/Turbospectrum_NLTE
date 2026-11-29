@@ -281,10 +281,12 @@ def _write_temp_turbospectrum_config(
     if base_cfg_path_raw:
         base_cfg_path = _abs_from(config_dir, str(base_cfg_path_raw))
         ts_cfg = _strip_private_keys(_load_json(base_cfg_path))
-        if overrides:
-            if not isinstance(overrides, Mapping):
-                raise ValueError("turbospectrum.overrides must be a JSON object")
-            ts_cfg = _deep_merge(ts_cfg, _normalize_synthesis_overrides(overrides, config_dir))
+    # Overrides apply on top of either a base config file or the inline block
+    # (they used to be dropped silently for inline configs).
+    if overrides:
+        if not isinstance(overrides, Mapping):
+            raise ValueError("turbospectrum.overrides must be a JSON object")
+        ts_cfg = _deep_merge(ts_cfg, _normalize_synthesis_overrides(overrides, config_dir))
 
     # Ensure project_root is set to something usable on the current machine.
     project_root = ts_cfg.get("project_root")

@@ -183,17 +183,37 @@ For elements other than Fe the script also downloads the model atom and writes
 `input_files/nlte_data/species_maps/SPECIES_LTE_NLTE_<El>.dat`. It prints the `nlte_info_file` line to add, and the
 grid needs a `[X/Fe]` column named after the element (e.g. `mg` in `grid.abundances`).
 
-Two more things are handled for you:
+#### Depth-scale tolerance: `turbospectrum.nlte.tau_tolerance_dex` (default **0.001 dex**, on unless you change it)
 
-- **Depth-scale mismatches.** Some published departure files were computed on a slightly different version of the
-  MARCS model they are named after: log τ₅₀₀₀ differs by a few 10⁻⁴ dex at some depths, which `bsyn` rejects
-  ("tau scales differ in model atmos and in departure coefficient file"). Within `turbospectrum.nlte.tau_tolerance_dex`
-  (default 0.001 dex) the pipeline relabels the depth column of a cached copy with the model's τ and logs a warning;
-  beyond it the row fails with the size of the mismatch. Set it to 0 to keep `bsyn`'s strict check.
-- **Whole grids.** If you need complete grids (e.g. to serve many projects), `./scripts/download_data.sh --nlte-atoms Fe Mg`
-  downloads only the listed elements' 1D MARCS grid, index and model atom (2-27 GB per element, kept zipped; the
-  sizes are printed first), and `setup_nlte.py ... --grid-dir input_files/nlte_data/departure_grids` then extracts
-  your box from them without streaming.
+Some published departure files were computed on a slightly different version of the MARCS model they are named
+after. Their log τ₅₀₀₀ differs from the model's by a few 10⁻⁴ dex at some depths. The Fe file for
+`s5500_g+2.0_m1.0_t02` at [Fe/H] 0 is off by up to 3.0×10⁻⁴ dex at 42 of its 56 depths, for example. `bsyn` itself
+accepts only a relative difference of 10⁻⁵ in τ (about 4×10⁻⁶ dex) and otherwise stops with "tau scales differ in
+model atmos and in departure coefficient file".
+
+The pipeline applies this rule per star:
+
+| max \|Δ log τ₅₀₀₀\| between departure file and model | what happens |
+|---|---|
+| within `bsyn`'s own 10⁻⁵ check | file used as is |
+| ≤ `tau_tolerance_dex` (default 0.001) | a cached copy gets the model's log τ₅₀₀₀ column; the departure coefficients are unchanged; a warning naming the file and offset is logged |
+| > `tau_tolerance_dex` | the star fails with the offset in the message and is dropped and reported by the merge |
+
+0.001 dex is a 0.23% shift in τ, far smaller than the depth spacing of a MARCS model (about 0.1–0.2 dex in log τ).
+The source files are never modified. To change the tolerance, or set it to 0 to keep `bsyn`'s strict check:
+
+```json
+"turbospectrum": { "nlte": { "tau_tolerance_dex": 0 } }
+```
+
+If your config builds on a base file (`turbospectrum.config`), put the same block under `turbospectrum.overrides`.
+
+#### Whole grids
+
+If you need complete grids (e.g. to serve many projects), `./scripts/download_data.sh --nlte-atoms Fe Mg`
+downloads only the listed elements' 1D MARCS grid, index and model atom (2-27 GB per element, kept zipped; the
+sizes are printed first), and `setup_nlte.py ... --grid-dir input_files/nlte_data/departure_grids` then extracts
+your box from them without streaming.
 
 About the species map's `'binary'` entries: Turbospectrum's own NLTE switch reads *one* departure file per species,
 the same for every star, which is only right for a single-atmosphere run. For grids use the per-star ASCII workflow
