@@ -1,15 +1,14 @@
 #!/bin/bash
-#PBS -P mk27
-#PBS -q rsaa
+# Site-specific directives (project, queue, storage, mail) are NOT set here.
+# Pass them at submit time, e.g.:
+#   qsub -P <project> -q normal -l storage=scratch/<project>+gdata/<project> ...
+# or export PROJECT/QUEUE/STORAGE and use scripts/submit_pipeline.sh.
 #PBS -N zsplit
 #PBS -r y
 #PBS -l ncpus=1
 #PBS -l mem=16GB
 #PBS -l walltime=12:00:00
 #PBS -j oe
-#PBS -M maja.jablonska@anu.edu.au
-#PBS -m bae
-#PBS -l storage=scratch/mk27+scratch/y89+gdata/y89
 
 # Shuffle-and-split a training .zarr into ~equal-size stores
 # (scripts/split_training_zarr.py). I/O-bound, single-process — 1 cpu is enough.

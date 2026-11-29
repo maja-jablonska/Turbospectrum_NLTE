@@ -526,7 +526,7 @@ Recommended:
 chunks = (1024–4096 samples, full_lambda)
 ```
 
-The current rechunk step (`scripts/rechunk_zarr.py` via `rechunk_array_example.pbs`) uses:
+The current rechunk step (`scripts/rechunk_zarr.py` via `examples/gadi/rechunk_array_example.pbs`) uses:
 
 ```
 ROW_CHUNK    = 128    # rows per chunk (all row-aligned 2D arrays)

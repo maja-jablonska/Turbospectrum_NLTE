@@ -1,10 +1,12 @@
 #!/bin/bash
 #PBS -N ts-pipeline-smoke
-#PBS -q normal
+# Site-specific directives (project, queue, storage, mail) are NOT set here.
+# Pass them at submit time, e.g.:
+#   qsub -P <project> -q normal -l storage=scratch/<project>+gdata/<project> ...
+# or export PROJECT/QUEUE/STORAGE and use scripts/submit_pipeline.sh.
 #PBS -l ncpus=4
 #PBS -l mem=16GB
 #PBS -l walltime=00:30:00
-#PBS -l storage=scratch/mk27
 #PBS -j oe
 
 set -euo pipefail
@@ -24,7 +26,7 @@ export VECLIB_MAXIMUM_THREADS=1
 # User-overridable knobs
 ############################################
 
-PROJECT="${PROJECT:-mk27}"
+PROJECT="${PROJECT:-}"
 PYTHON_BIN="${PYTHON_BIN:-}"
 MAMBA_ENV_NAME="${MAMBA_ENV_NAME:-astro}"
 CONFIG_PATH="${CONFIG_PATH:-configs/pipeline/config_pipeline.json}"
@@ -76,7 +78,7 @@ if [[ -z "${PYTHON_BIN}" ]]; then
   fi
 fi
 
-RUN_ROOT="/scratch/${PROJECT}/${USER}/Turbospectrum_NLTE_smoke/${PBS_JOBID}"
+RUN_ROOT="/scratch/${PROJECT:?set RUN_ROOT, or PROJECT for the /scratch default}/${USER}/Turbospectrum_NLTE_smoke/${PBS_JOBID}"
 
 echo "[gadi-smoke] repo=${PBS_O_WORKDIR}"
 echo "[gadi-smoke] run_root=${RUN_ROOT}"

@@ -1,4 +1,4 @@
-"""Failure-policy tests for turbospectrum_pipeline_example.pbs (no Turbospectrum needed)."""
+"""Failure-policy tests for examples/gadi/turbospectrum_pipeline_example.pbs (no Turbospectrum needed)."""
 import json
 import os
 import subprocess
@@ -8,7 +8,7 @@ import numpy as np
 import zarr
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-PBS_SCRIPT = os.path.join(REPO_ROOT, "turbospectrum_pipeline_example.pbs")
+PBS_SCRIPT = os.path.join(REPO_ROOT, "examples/gadi/turbospectrum_pipeline_example.pbs")
 SYNTHESIS_CONFIG = os.path.join(REPO_ROOT, "configs", "synthesis", "config_sample_comprehensive.json")
 sys.path.insert(0, os.path.join(REPO_ROOT, "scripts"))
 

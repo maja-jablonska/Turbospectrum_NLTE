@@ -9,7 +9,7 @@ import zarr
 
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-PBS_SCRIPT = os.path.join(REPO_ROOT, "turbospectrum_pipeline_example.pbs")
+PBS_SCRIPT = os.path.join(REPO_ROOT, "examples/gadi/turbospectrum_pipeline_example.pbs")
 SYNTHESIS_CONFIG = os.path.join(REPO_ROOT, "configs", "synthesis", "config_sample_comprehensive.json")
 
 

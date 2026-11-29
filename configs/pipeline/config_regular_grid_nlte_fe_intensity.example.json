@@ -1,7 +1,7 @@
 {
   "_comment": "Regular-grid example for Fe NLTE intensity synthesis using per-abundance ASCII departure files.",
   "_note": [
-    "Use with: python scripts/pipeline_from_config.py --config configs/pipeline/config_regular_grid_nlte_fe_intensity.example.json (or qsub turbospectrum_pipeline_example.pbs)",
+    "Use with: python scripts/pipeline_from_config.py --config configs/pipeline/config_regular_grid_nlte_fe_intensity.example.json (or qsub examples/gadi/turbospectrum_pipeline_example.pbs)",
     "This example combines the Fe NLTE ASCII-departure selection workflow with Intensity-mode output.",
     "mu_range creates target-mu rows in the regular grid; the synthesized runtime config is materialized with mu_sampling.mode='nearest' so each row keeps the closest mu from the Turbospectrum Intensity output.",
     "Populate the NLTE ASCII departure directory first (for example with scripts/export_nlte_grid_ascii.py) before running a full synthesis job.",
@@ -47,7 +47,7 @@
       "For Fe, abundance_column='feh' with abundance_scale='relative' maps A(Fe)=solar_fe+[Fe/H] on the Magg abundance scale used by the synthesis runner.",
       "match='nearest' chooses the closest available _abu+X.XXX ASCII file for the selected model atmosphere."
     ],
-    "directory": "/g/data/y89/mj8805/DATA/DEP/nlte_departures_ascii",
+    "directory": "../../DATA/DEP/nlte_departures_ascii",
     "species": "Fe",
     "abundance_column": "feh",
     "abundance_scale": "relative",
@@ -69,13 +69,13 @@
       },
       "nlte": {
         "enabled": true,
-        "nlte_info_file": "/g/data/y89/mj8805/DATA/SPECIES_LTE_NLTE.dat"
+        "nlte_info_file": "../../DATA/SPECIES_LTE_NLTE.dat"
       }
     }
   },
   "outputs": {
     "_note": "run_root is resolved relative to this config unless absolute; output paths under outputs/... are resolved relative to run_root.",
-    "run_root": "/g/data/y89/mj8805/runs/fe-nlte",
+    "run_root": "../../runs/fe-nlte",
     "grid_csv": "outputs/grids/regular_parameter_grid.csv",
     "grid_zarr": "outputs/grids/regular_parameter_grid.zarr",
     "grid_index_parquet": "outputs/grids/index.parquet",

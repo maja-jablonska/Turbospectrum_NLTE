@@ -54,7 +54,7 @@ if a run needs a bounded metallicity mismatch instead.
 Before 2026-10-12 `_build_abundance_controls` wrote the grid's `c`, `n`, `o` columns ([X/Fe] offsets)
 straight into bsyn's `INDIVIDUAL ABUNDANCES` block, which `makeabund.f` reads as absolute log eps
 (`abund(iel) = fixabund(iel)`). Every spectrum of the HARPS campaigns (`harps_gaps`, `harps_clean2`,
-merged into `/g/data/y89/mj8805/harps_final.zarr`, and hence the `TPayne-spice-harps` emulator) was
+merged into `harps_final.zarr`, and hence the `TPayne-spice-harps` emulator) was
 therefore synthesised with A(C) = A(N) = A(O) ~ 0: no CH, CN, C2, OH/CO opacity, no C/N/O atomic
 lines, atmospheres unaffected. `a`, `r`, `s` were always correct (ALPHA/Fe, R-/S-PROCESS keywords),
 and grids that pass other elements (e.g. `fe` for the Kochukhov grid) pass absolute values correctly.

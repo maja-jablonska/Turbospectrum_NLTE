@@ -3,7 +3,7 @@
   "grid": {
     "grid_version": "rerun-rejects-v1",
     "sampling": "rerun_csv",
-    "rows_csv": "/g/data/y89/mj8805/harps_clean2_rejects.csv",
+    "rows_csv": "../../runs/rerun-rejects/rejects.csv",
     "dedupe_rows": false,
     "synthesis": {
       "lam_min": 5000.0,
@@ -48,7 +48,7 @@
     }
   },
   "outputs": {
-    "run_root": "/scratch/mk27/USER/Turbospectrum_NLTE/rerun-rejects"
+    "run_root": "../../runs/rerun-rejects"
   },
   "runtime": {
     "workers": 32,

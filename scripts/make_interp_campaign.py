@@ -29,9 +29,16 @@ import zarr
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run_turbospectrum as RT  # noqa: E402
 
-GADI_ROOT = "/scratch/mk27/mj8805/harps_interp_t02"
-TS_ROOT = "/scratch/mk27/mj8805/Turbospectrum_NLTE"
-PYTHON_BIN = "/g/data/y89/mj8805/miniforge/envs/astro/bin/python"
+# Site paths on the cluster, taken from the environment (no defaults: they are user-specific).
+#   CAMPAIGN_ROOT  where rows/, per-job run roots and jobids.txt live, e.g. /scratch/<proj>/$USER/harps_interp_t02
+#   TS_ROOT        the repo checkout on the cluster, e.g. /scratch/<proj>/$USER/Turbospectrum_NLTE
+#   PYTHON_BIN     python of the env that has the pipeline deps
+#   PBS_PROJECT    PBS project code (-P); PBS_STORAGE the -l storage= value (optional)
+GADI_ROOT = os.environ.get("CAMPAIGN_ROOT", "")
+TS_ROOT = os.environ.get("TS_ROOT", "")
+PYTHON_BIN = os.environ.get("PYTHON_BIN", "")
+PBS_PROJECT = os.environ.get("PBS_PROJECT", "")
+PBS_STORAGE = os.environ.get("PBS_STORAGE", "")
 COLUMNS = ["teff", "logg", "feh", "turbvel", "t_value", "a", "c", "n", "o", "r", "s", "mu"]
 ATMOSPHERE = {"selection": "interpolate", "turb_label": "02", "max_widen": 2, "spherical_below_logg": 3.0}
 MOLECULES_FULL, MOLECULES_TRIMMED = "molecules-420-920nm", "molecules-3760-6930A"
@@ -39,7 +46,7 @@ MOLECULE_SHA256 = f"{GADI_ROOT}/molecules-3760-6930A.sha256"
 LINELIST_DIR = f"{TS_ROOT}/input_files/linelists"
 
 PBS_HEAD = """#!/bin/bash
-#PBS -P mk27
+#PBS -P {project}
 #PBS -q {queue}
 #PBS -N {name}
 #PBS -r y
@@ -49,8 +56,7 @@ PBS_HEAD = """#!/bin/bash
 #PBS -l walltime={walltime}
 #PBS -j oe
 #PBS -m a
-#PBS -l storage=scratch/mk27+scratch/y89+gdata/y89
-"""
+{storage}"""
 
 
 def load_grid(path):
@@ -139,7 +145,7 @@ def main():
     ap.add_argument("--rows", type=int, default=300000)
     ap.add_argument("--rows-per-subjob", type=int, default=2500)
     ap.add_argument("--ncpus", type=int, default=104)
-    ap.add_argument("--queue", default="rsaa")
+    ap.add_argument("--queue", default="normal")
     ap.add_argument("--mem", default="480GB")
     ap.add_argument("--jobfs", default="200GB")
     ap.add_argument("--test-ncpus", type=int, default=48)
@@ -147,6 +153,10 @@ def main():
     ap.add_argument("--walltime", default="10:00:00")
     ap.add_argument("--atmosphere-path", required=True, help="local MARCS store (identical to Gadi's) for the test-row picks")
     a = ap.parse_args()
+    missing = [k for k, v in (("CAMPAIGN_ROOT", GADI_ROOT), ("TS_ROOT", TS_ROOT), ("PYTHON_BIN", PYTHON_BIN),
+                              ("PBS_PROJECT", PBS_PROJECT)) if not v]
+    if missing:
+        raise SystemExit("set these environment variables first: " + ", ".join(missing))
 
     rng = np.random.default_rng(20261027)
     cols = load_grid(a.grid_zarr)
@@ -177,23 +187,23 @@ def main():
         env = (f"export CONFIG_PATH=configs/pipeline/config_harps_interp_t02_{tag}.json PYTHON_BIN={PYTHON_BIN} "
                f"RUN_ROOT={GADI_ROOT}/{tag}\n")
         with open(os.path.join(a.out_dir, "pbs", f"array_{tag}.pbs"), "w") as fh:
-            fh.write(PBS_HEAD.format(queue=a.queue, name=f"ai-{tag}", ncpus=a.ncpus, mem=a.mem, jobfs=a.jobfs, walltime=a.walltime))
+            fh.write(PBS_HEAD.format(project=PBS_PROJECT, storage=(f"#PBS -l storage={PBS_STORAGE}\n" if PBS_STORAGE else ""), queue=a.queue, name=f"ai-{tag}", ncpus=a.ncpus, mem=a.mem, jobfs=a.jobfs, walltime=a.walltime))
             fh.write("#PBS -J 0-9\n")
             fh.write(env + stage_block(cfg))
             fh.write(f"export WORKERS={a.ncpus} SHARD_COUNT=10\n")
-            fh.write('exec bash "${PBS_O_WORKDIR}/turbospectrum_pipeline_example.pbs"\n')
+            fh.write('exec bash "${PBS_O_WORKDIR}/examples/gadi/turbospectrum_pipeline_example.pbs"\n')
         with open(os.path.join(a.out_dir, "pbs", f"finalize_{tag}.pbs"), "w") as fh:
-            fh.write(PBS_HEAD.format(queue=a.queue, name=f"ai-fin-{tag}", ncpus=8, mem="64GB", jobfs="50GB", walltime="03:00:00"))
+            fh.write(PBS_HEAD.format(project=PBS_PROJECT, storage=(f"#PBS -l storage={PBS_STORAGE}\n" if PBS_STORAGE else ""), queue=a.queue, name=f"ai-fin-{tag}", ncpus=8, mem="64GB", jobfs="50GB", walltime="03:00:00"))
             fh.write(env + "export WORKERS=8 FINALIZE_ONLY=1 SHARD_COUNT=10\n")
-            fh.write('exec bash "${PBS_O_WORKDIR}/turbospectrum_pipeline_example.pbs"\n')
+            fh.write('exec bash "${PBS_O_WORKDIR}/examples/gadi/turbospectrum_pipeline_example.pbs"\n')
         jobs.append((tag, len(rows)))
 
     with open(os.path.join(a.out_dir, "pbs", f"{t}.pbs"), "w") as fh:
-        fh.write(PBS_HEAD.format(queue=a.queue, name=f"ai-{t}", ncpus=a.test_ncpus, mem="190GB", jobfs=a.jobfs, walltime="03:00:00"))
+        fh.write(PBS_HEAD.format(project=PBS_PROJECT, storage=(f"#PBS -l storage={PBS_STORAGE}\n" if PBS_STORAGE else ""), queue=a.queue, name=f"ai-{t}", ncpus=a.test_ncpus, mem="190GB", jobfs=a.jobfs, walltime="03:00:00"))
         fh.write(f"export CONFIG_PATH=configs/pipeline/config_harps_interp_t02_{t}.json PYTHON_BIN={PYTHON_BIN} "
                  f"RUN_ROOT={GADI_ROOT}/{t} WORKERS={a.test_ncpus} CLEANUP_SHARDS=0\n")
         fh.write(TRIM_BLOCK + stage_block(test_cfg))
-        fh.write('bash "${PBS_O_WORKDIR}/turbospectrum_pipeline_example.pbs"; rc=$?\n')
+        fh.write('bash "${PBS_O_WORKDIR}/examples/gadi/turbospectrum_pipeline_example.pbs"; rc=$?\n')
         fh.write('echo "pipeline rc=$rc"\n')
         fh.write(f'"$PYTHON_BIN" "${{PBS_O_WORKDIR}}/scripts/check_interp_atmosphere_run.py" {GADI_ROOT}/{t} --expected-rows 96; crc=$?\n')
         fh.write('exit $(( rc != 0 ? rc : crc ))\n')

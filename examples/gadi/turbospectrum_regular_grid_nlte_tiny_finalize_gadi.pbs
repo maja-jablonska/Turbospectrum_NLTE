@@ -1,23 +1,22 @@
 #!/bin/bash
-#PBS -P mk27
-#PBS -q rsaa
+# Site-specific directives (project, queue, storage, mail) are NOT set here.
+# Pass them at submit time, e.g.:
+#   qsub -P <project> -q normal -l storage=scratch/<project>+gdata/<project> ...
+# or export PROJECT/QUEUE/STORAGE and use scripts/submit_pipeline.sh.
 #PBS -N ts-rg-nlte-tiny-f
 #PBS -l ncpus=2
 #PBS -l mem=8GB
 #PBS -l jobfs=10GB
 #PBS -l walltime=00:20:00
 #PBS -j oe
-#PBS -M maja.jablonska@anu.edu.au
-#PBS -m bae
-#PBS -l storage=scratch/mk27+scratch/y89
 
 set -euo pipefail
 cd "${PBS_O_WORKDIR}"
 
 export CONFIG_PATH="${CONFIG_PATH:-configs/pipeline/config_regular_grid_nlte_fe_tiny_gadi.json}"
-export PROJECT="${PROJECT:-mk27}"
+export PROJECT="${PROJECT:-}"
 export USER_ID="${USER_ID:-$(whoami)}"
-export RUN_ROOT="${RUN_ROOT:-/scratch/${PROJECT}/${USER_ID}/Turbospectrum_NLTE_regular_nlte_tiny}"
+export RUN_ROOT="${RUN_ROOT:-/scratch/${PROJECT:?set RUN_ROOT, or PROJECT for the /scratch default}/${USER_ID}/Turbospectrum_NLTE_regular_nlte_tiny}"
 export FINALIZE_ONLY=1
 export VALIDATE_WORKERS="${VALIDATE_WORKERS:-2}"
 export MERGE_CHUNK_ROWS="${MERGE_CHUNK_ROWS:-8}"

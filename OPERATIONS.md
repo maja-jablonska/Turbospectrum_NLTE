@@ -221,7 +221,7 @@ Resource directives should use the flat format:
 
 Avoid the `select=1:ncpus=32:mem=64gb` form — it allocates a full node even when packing would suffice.
 
-For multi-socket nodes (e.g. 96-CPU benchmark), `numactl --localalloc` is applied automatically when available (see `pbs_benchmark_workers_96.pbs`).
+For multi-socket nodes (e.g. 96-CPU benchmark), `numactl --localalloc` is applied automatically when available (see `examples/gadi/pbs_benchmark_workers_96.pbs`).
 
 ## Temp & Scratch Policy
 
@@ -245,10 +245,10 @@ Temp survival across runs is considered a bug.
 
 ### Post-Merge Cleanup (Inode Reclamation)
 
-After a successful merge, the shard directory should be removed to reclaim inodes. The PBS merge scripts (`merge_shards_example.pbs`, `turbospectrum_pipeline_example.pbs`) do this automatically unless disabled:
+After a successful merge, the shard directory should be removed to reclaim inodes. The PBS merge scripts (`examples/gadi/merge_shards_example.pbs`, `examples/gadi/turbospectrum_pipeline_example.pbs`) do this automatically unless disabled:
 
 ```bash
-CLEANUP_SHARDS=0 qsub merge_shards_example.pbs   # keep shards after merge
+CLEANUP_SHARDS=0 qsub examples/gadi/merge_shards_example.pbs   # keep shards after merge
 ```
 
 Default behavior: shards are deleted after merge; scratch tmp is cleaned after synthesis.
@@ -410,7 +410,7 @@ If file count grows faster than shard count, investigate chunk sizes. The author
 
 ## Safety Switches (Strongly Recommended)
 
-What exists today (`turbospectrum_pipeline_example.pbs` env vars / `runtime.*` config keys):
+What exists today (`examples/gadi/turbospectrum_pipeline_example.pbs` env vars / `runtime.*` config keys):
 
 * `runtime.max_failures` -> `--max-failures`: rows allowed to fail before a shard exits non-zero
 * `runtime.fail_fast_after` -> `--fail-fast-after`: consecutive row failures that abort a shard
