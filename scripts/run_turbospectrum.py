@@ -25,6 +25,7 @@ try:
         ensure_nlte_info_paths_slash_terminated,
         materialize_nlte_info_with_departure_override,
         read_departure_file_abundance,
+        align_departure_tau,
         resolve_absolute_abundance,
         select_departure_file,
         selector_from_row,
@@ -35,6 +36,7 @@ except ImportError:
         ensure_nlte_info_paths_slash_terminated,
         materialize_nlte_info_with_departure_override,
         read_departure_file_abundance,
+        align_departure_tau,
         resolve_absolute_abundance,
         select_departure_file,
         selector_from_row,
@@ -244,6 +246,8 @@ def _normalize_config_dict(cfg_data: dict, default_project_root: str) -> dict:
         nlte_cfg = top_nlte_cfg
     flat["nlte"] = nlte_cfg.get("enabled", False)
     flat["nlte_info_file"] = nlte_cfg.get("nlte_info_file", "")
+    if "tau_tolerance_dex" in nlte_cfg:
+        flat["nlte_tau_tolerance_dex"] = nlte_cfg["tau_tolerance_dex"]
 
     provenance_cfg = cfg_data.get("provenance", {}) or {}
     model_atmosphere_cfg = cfg_data.get("model_atmosphere", {}) or {}
@@ -342,7 +346,7 @@ def _normalize_config_dict(cfg_data: dict, default_project_root: str) -> dict:
     flat["grid_points_file"] = cfg_data.get("grid_points_file", "")
 
     # Atmosphere selection (see TurbospectrumConfig.atmosphere_selection).
-    for key in ("selection", "turb_label", "max_widen", "spherical_below_logg"):
+    for key in ("selection", "turb_label", "max_widen", "spherical_below_logg", "max_snap"):
         if key in model_atmosphere_cfg:
             flat[f"atmosphere_{key}"] = model_atmosphere_cfg[key]
 
@@ -357,6 +361,12 @@ class TurbospectrumConfig:
     # NLTE options
     nlte: bool = False
     nlte_info_file: str = ""
+    # Largest |delta log tau5| between a departure file and its MARCS model that
+    # is accepted by relabelling the file's depth column with the model's
+    # (config: turbospectrum.nlte.tau_tolerance_dex). Some published departure
+    # grids were computed on a slightly different model version (offsets of a
+    # few 1e-4 dex), which bsyn rejects outright. 0 restores bsyn's own check.
+    nlte_tau_tolerance_dex: float = 1e-3
     force: bool = False
     
     # Input Directories (Absolute paths recommended)
@@ -377,6 +387,14 @@ class TurbospectrumConfig:
     atmosphere_turb_label: str = "02"
     atmosphere_max_widen: int = 1
     atmosphere_spherical_below_logg: float = 3.0
+    # Optional limit on how far the atmosphere actually used may sit from the
+    # requested point, per axis: {"teff": K, "logg": dex, "feh": dex}. A row
+    # whose resolved atmosphere is further away on any listed axis fails (and is
+    # dropped and reported by the merge) instead of being synthesised on the
+    # wrong model. Axes left out are unlimited; {} / None disables the check.
+    # {"teff": 0, "logg": 0, "feh": 0} demands an exact MARCS node. Applies to
+    # the nearest-neighbour snap; interpolated atmospheres sit at the request.
+    atmosphere_max_snap: Optional[Dict[str, float]] = None
 
     # Output Directories
     output_dir: str = ""
@@ -467,6 +485,10 @@ class TurbospectrumConfig:
         if self.atmosphere_max_widen < 0:
             raise ValueError(f"atmosphere_max_widen must be >= 0, got {self.atmosphere_max_widen!r}")
         self.atmosphere_spherical_below_logg = float(self.atmosphere_spherical_below_logg)
+        self.atmosphere_max_snap = normalize_max_snap(self.atmosphere_max_snap)
+        self.nlte_tau_tolerance_dex = float(self.nlte_tau_tolerance_dex)
+        if not self.nlte_tau_tolerance_dex >= 0:
+            raise ValueError(f"nlte.tau_tolerance_dex must be >= 0, got {self.nlte_tau_tolerance_dex!r}")
         if self.atmosphere_selection == "interpolate" and self.nlte:
             # NLTE departure lookup keys on the MARCS model stem of the atmosphere file.
             raise ValueError("atmosphere_selection='interpolate' is not supported with NLTE yet")
@@ -1110,6 +1132,51 @@ def parse_marcs_composition(model_path: str) -> Dict[str, float]:
     }
 
 
+_MAX_SNAP_AXES = {"teff": "marcs_teff", "logg": "marcs_logg", "feh": "marcs_fe_h"}
+
+
+def normalize_max_snap(value: Any) -> Dict[str, float]:
+    """Validate ``model_atmosphere.max_snap`` into {axis: non-negative float}."""
+    if value in (None, "", {}):
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"model_atmosphere.max_snap must be a mapping like {{'feh': 0.1}}, got {value!r}")
+    out: Dict[str, float] = {}
+    for axis, limit in value.items():
+        key = str(axis).strip().lower()
+        if key.startswith("_"):
+            continue
+        if key not in _MAX_SNAP_AXES:
+            raise ValueError(
+                f"model_atmosphere.max_snap: unknown axis {axis!r} (use {sorted(_MAX_SNAP_AXES)})"
+            )
+        limit = float(limit)
+        if not limit >= 0:
+            raise ValueError(f"model_atmosphere.max_snap[{axis!r}] must be >= 0, got {limit!r}")
+        out[key] = limit
+    return out
+
+
+def atmosphere_snap_violations(
+    requested: Mapping[str, float], used: Mapping[str, float], max_snap: Mapping[str, float]
+) -> List[str]:
+    """Axes where the atmosphere used is further from the request than ``max_snap`` allows."""
+    problems: List[str] = []
+    for axis, limit in max_snap.items():
+        got = used.get(_MAX_SNAP_AXES[axis])
+        want = requested.get(axis)
+        if got is None or want is None:
+            continue
+        got, want = float(got), float(want)
+        if not math.isfinite(got):
+            problems.append(f"{axis}: atmosphere value unknown")
+            continue
+        # Small epsilon: MARCS node values are exact in float32, requests may not be.
+        if abs(got - want) > limit + 1e-6 * max(1.0, abs(want)):
+            problems.append(f"{axis} {want:g} -> {got:g} (|d|={abs(got - want):g} > {limit:g})")
+    return problems
+
+
 def parse_marcs_atmosphere_params(model_path: str) -> Dict[str, float]:
     """Extract the MARCS atmosphere's teff/logg/turb from its filename.
 
@@ -1591,10 +1658,23 @@ def _resolve_nlte_ascii_runtime_info(
     tmp_root = os.path.abspath(
         str(config.tmp_dir if config.tmp_dir else os.path.join(config.project_root, "tmp"))
     )
+    departure_for_bsyn, tau_offset_dex = align_departure_tau(
+        selected_candidate.path,
+        str(model_input_path),
+        tolerance_dex=config.nlte_tau_tolerance_dex,
+        output_root=tmp_root,
+    )
+    if departure_for_bsyn != selected_candidate.path:
+        logging.getLogger("turbospectrum").warning(
+            "NLTE departures %s: depth scale differs from %s by up to %.1e dex; relabelled with the "
+            "model's log tau5 (turbospectrum.nlte.tau_tolerance_dex=%g)",
+            os.path.basename(selected_candidate.path), os.path.basename(str(model_input_path)),
+            tau_offset_dex, config.nlte_tau_tolerance_dex,
+        )
     runtime_nlte_info_file = materialize_nlte_info_with_departure_override(
         base_info_path=base_nlte_info_file,
         selector=selector,
-        departure_file_path=selected_candidate.path,
+        departure_file_path=departure_for_bsyn,
         output_root=tmp_root,
     )
     departure_file_abundance = read_departure_file_abundance(selected_candidate.path)
@@ -1608,6 +1688,8 @@ def _resolve_nlte_ascii_runtime_info(
         "abundance_column": abundance_column,
         "species": selector.species,
         "model_stem": model_stem,
+        "tau_offset_dex": float(tau_offset_dex),
+        "tau_relabelled": departure_for_bsyn != selected_candidate.path,
     }
 
 # Distance scales of the nearest-atmosphere snap, roughly matching common MARCS
@@ -2169,6 +2251,8 @@ def run_single_synthesis(args):
                     "nlte_ascii_departure_file_abundance": f"{nlte_ascii_info['departure_file_abundance']:+0.3f}",
                     "nlte_ascii_species": nlte_ascii_info["species"],
                     "nlte_ascii_abundance_column": nlte_ascii_info["abundance_column"],
+                    "nlte_ascii_tau_relabelled": "1" if nlte_ascii_info.get("tau_relabelled") else "0",
+                    "nlte_ascii_tau_offset_dex": f"{nlte_ascii_info.get('tau_offset_dex', float('nan')):.2e}",
                 }
             )
         return {
@@ -2239,6 +2323,20 @@ def run_single_synthesis(args):
             "marcs_turb": float(model_turb_str),
             "marcs_interp": 0.0 if atm_bracket["node_path"] else 1.0 + atm_bracket["widen"],
         }
+
+    if config.atmosphere_max_snap and atm_bracket is None:
+        snap_problems = atmosphere_snap_violations(
+            {"teff": teff, "logg": logg, "feh": feh},
+            {**marcs_atm, **marcs_composition},
+            config.atmosphere_max_snap,
+        )
+        if snap_problems:
+            return build_result(
+                "error",
+                "Nearest MARCS atmosphere is outside model_atmosphere.max_snap: "
+                + "; ".join(snap_problems)
+                + f" [{os.path.basename(model_input_path)}]",
+            )
 
     # Check if output exists and skip if force is False. This runs after the
     # atmosphere is resolved so a reused spectrum (e.g. the other mu-rows of

@@ -502,3 +502,64 @@ class NlteAsciiDepartureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --------------------------------------------------------------------------- tau alignment
+def _write_model_and_departures(tmp_path, dep_offsets):
+    from textwrap import dedent
+
+    log_tau = [-4.5266, -4.3340, -4.1536, 0.0841]
+    model = tmp_path / "s5500_g+2.0_m1.0_t02_st_z+0.00_a+0.00_c+0.00_n+0.00_o+0.00_r+0.00_s+0.00.mod"
+    rows = "\n".join(f"{k + 1:3d} -5.00 {t: .4f} -1.9E+10  3717.6  6.5E-04  7.3E+00  1.2E+00  0.0E+00"
+                     for k, t in enumerate(log_tau))
+    model.write_text(dedent("""\
+        s5500_g+2.0_m1.0_t02_st_z+0.00
+          4 Number of depth points
+        Model structure
+         k lgTauR  lgTau5    Depth     T        Pe          Pg         Prad       Pturb
+        """) + rows + "\n Assorted logarithmic partial pressures\n")
+    dep = tmp_path / "000001_s5500_abu+7.500.dat"
+    header = "".join("# parameter 1.0 1.0\n" for _ in range(8))
+    taus = "".join(f"{t + d: .8E}\n" for t, d in zip(log_tau, dep_offsets))
+    coeffs = "".join("0.9 1.1\n" for _ in log_tau)
+    dep.write_text(header + "7.500\n4\n2\n" + taus + coeffs)
+    return dep, model, log_tau
+
+
+def test_align_departure_tau_untouched_when_matching(tmp_path):
+    from scripts.nlte_ascii_departures import align_departure_tau
+
+    dep, model, _ = _write_model_and_departures(tmp_path, [0, 0, 0, 0])
+    path, delta = align_departure_tau(str(dep), str(model), tolerance_dex=1e-3, output_root=str(tmp_path / "c"))
+    assert path == str(dep) and delta < 1e-9
+
+
+def test_align_departure_tau_relabels_within_tolerance(tmp_path):
+    from scripts.nlte_ascii_departures import align_departure_tau, read_departure_file_abundance
+
+    dep, model, log_tau = _write_model_and_departures(tmp_path, [0, 1e-4, 3e-4, 0])
+    path, delta = align_departure_tau(str(dep), str(model), tolerance_dex=1e-3, output_root=str(tmp_path / "c"))
+    assert path != str(dep) and abs(delta - 3e-4) < 1e-9
+    src, out = dep.read_text().splitlines(), open(path).read().splitlines()
+    assert len(src) == len(out)
+    assert out[:11] == src[:11]                                   # 8 header lines + abundance/ndep/nlevel
+    assert [float(x) for x in out[11:15]] == log_tau              # depth column now the model's
+    assert out[15:] == src[15:]                                   # departure coefficients unchanged
+    assert read_departure_file_abundance(path) == 7.5
+    assert dep.read_text() == "\n".join(src) + "\n"               # source never modified
+    # Cached: a second call returns the same file.
+    again, _ = align_departure_tau(str(dep), str(model), tolerance_dex=1e-3, output_root=str(tmp_path / "c"))
+    assert again == path
+
+
+def test_align_departure_tau_rejects_beyond_tolerance(tmp_path):
+    import pytest
+
+    from scripts.nlte_ascii_departures import align_departure_tau
+
+    dep, model, _ = _write_model_and_departures(tmp_path, [0, 0, 3e-4, 0])
+    with pytest.raises(ValueError, match="tau_tolerance_dex"):
+        align_departure_tau(str(dep), str(model), tolerance_dex=0, output_root=str(tmp_path / "c"))
+    dep, model, _ = _write_model_and_departures(tmp_path, [0, 0, 0.05, 0])
+    with pytest.raises(ValueError, match="different depth scales"):
+        align_departure_tau(str(dep), str(model), tolerance_dex=1e-3, output_root=str(tmp_path / "c"))

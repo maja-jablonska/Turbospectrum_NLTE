@@ -204,6 +204,94 @@ def _coerce_float(raw_value: Any, *, label: str) -> float:
         raise ValueError(f"{label} must be numeric, got {raw_value!r}") from exc
 
 
+# bsyn.f stops when any |tau_dep / tau_model - 1| exceeds 1e-5. Stay a little
+# inside that so a file we leave untouched is never rejected by the Fortran.
+_BSYN_TAU_RTOL = 5e-6
+
+
+def read_marcs_log_tau5(model_path: str) -> list[str]:
+    """The lgTau5 column of a MARCS ``.mod`` file, as the strings written there."""
+    with open(model_path, "r", encoding="utf-8", errors="replace") as handle:
+        lines = handle.read().splitlines()
+    for i, line in enumerate(lines):
+        if "lgTauR" in line and "lgTau5" in line:
+            col = line.split().index("lgTau5")
+            out: list[str] = []
+            for row in lines[i + 1:]:
+                fields = row.split()
+                if not fields or not fields[0].isdigit():
+                    break
+                out.append(fields[col])
+            return out
+    raise ValueError(f"no 'lgTauR lgTau5' structure table in MARCS model {model_path}")
+
+
+def align_departure_tau(
+    departure_path: str,
+    model_path: str,
+    *,
+    tolerance_dex: float,
+    output_root: str,
+) -> tuple[str, float]:
+    """Make a departure file's depth scale agree with the model atmosphere.
+
+    Some published departure grids were computed on a slightly different
+    version of the MARCS model they are labelled with: log tau5 differs by a
+    few 1e-4 dex at some depths, and bsyn then stops with "tau scales differ in
+    model atmos and in departure coefficient file". Within ``tolerance_dex``
+    the departure coefficients are kept as they are and the depth column is
+    relabelled with the model's log tau5 (written to a cached copy; the source
+    file is never modified). Beyond it a ValueError explains the mismatch.
+
+    Returns ``(path to hand to bsyn, max |delta log tau|)``. A file that already
+    matches is returned unchanged. When the two cannot be compared (unreadable
+    model, different depth counts) the original path is returned with NaN and
+    bsyn's own check decides.
+    """
+    with open(departure_path, "r", encoding="utf-8", errors="replace") as handle:
+        lines = handle.read().splitlines(keepends=True)
+    data_idx = [i for i, ln in enumerate(lines) if ln.strip() and not ln.lstrip().startswith(("#", "!"))]
+    try:
+        ndep = int(lines[data_idx[1]].split()[0])
+        tau_idx = data_idx[3:3 + ndep]
+        dep_log_tau = np.array([float(lines[i].split()[0]) for i in tau_idx])
+        model_strings = read_marcs_log_tau5(model_path)
+    except (IndexError, ValueError, OSError):
+        return departure_path, float("nan")
+    if len(tau_idx) != ndep or len(model_strings) != ndep:
+        return departure_path, float("nan")
+    model_log_tau = np.array([float(x) for x in model_strings])
+
+    delta = np.abs(dep_log_tau - model_log_tau)
+    max_delta = float(np.max(delta)) if delta.size else 0.0
+    if np.all(np.abs(10.0 ** (dep_log_tau - model_log_tau) - 1.0) <= _BSYN_TAU_RTOL):
+        return departure_path, max_delta
+    if not max_delta <= float(tolerance_dex):
+        worst = int(np.argmax(delta))
+        raise ValueError(
+            f"departure file {os.path.basename(departure_path)} and model atmosphere "
+            f"{os.path.basename(model_path)} have different depth scales: |delta log tau5| up to "
+            f"{max_delta:.2e} dex (depth {worst + 1}), above turbospectrum.nlte.tau_tolerance_dex="
+            f"{float(tolerance_dex):g}. The departures were probably computed on another version of "
+            "this model; raise the tolerance only if you accept that."
+        )
+
+    digest = hashlib.sha256(
+        f"{_as_abspath(departure_path)}|{_as_abspath(model_path)}".encode("utf-8")
+    ).hexdigest()[:16]
+    target = os.path.join(_as_abspath(output_root), "nlte_tau_aligned", digest, os.path.basename(departure_path))
+    if not os.path.isfile(target):
+        for i, value in zip(tau_idx, model_strings):
+            lines[i] = f" {value}\n"
+        # No note in the file itself: bsyn reads exactly eight header lines.
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        tmp = f"{target}.tmp-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.writelines(lines)
+        os.replace(tmp, target)
+    return target, max_delta
+
+
 def read_departure_file_abundance(path: str) -> float:
     """Read the abundance stored inside a TS ASCII departure file.
 

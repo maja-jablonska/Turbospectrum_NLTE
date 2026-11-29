@@ -394,6 +394,37 @@ def _compute_model_ids(params: np.ndarray) -> np.ndarray:
     return ids
 
 
+def atmosphere_snap_summary(params: np.ndarray, param_names: Sequence[str]) -> Dict[str, Any]:
+    """How far the MARCS atmospheres used sit from the requested parameters.
+
+    Compares each requested axis with the atmosphere-used column recorded per
+    row (teff/marcs_teff, logg/marcs_logg, feh/marcs_fe_h). ``n_offset`` counts
+    rows that differ on any axis. Nearest-mode grids that are not on MARCS nodes
+    are expected to be offset (by up to half a grid step); a large ``max_abs``
+    means a hole in the MARCS grid was filled by a distant model.
+    """
+    names = [str(n) for n in param_names]
+    pairs = {"teff": ("marcs_teff", 0.5), "logg": ("marcs_logg", 0.005), "feh": ("marcs_fe_h", 0.005)}
+    n_rows = int(params.shape[0]) if params.ndim == 2 else 0
+    summary: Dict[str, Any] = {"n_rows": n_rows, "n_offset": 0, "max_abs": {}, "n_offset_by_axis": {}}
+    if n_rows == 0:
+        return summary
+    any_offset = np.zeros(n_rows, dtype=bool)
+    for axis, (used_name, eps) in pairs.items():
+        if axis not in names or used_name not in names:
+            continue
+        delta = np.abs(params[:, names.index(used_name)].astype(np.float64) - params[:, names.index(axis)])
+        finite = np.isfinite(delta)
+        if not finite.any():
+            continue
+        off = finite & (delta > eps)
+        any_offset |= off
+        summary["max_abs"][axis] = float(np.max(delta[finite]))
+        summary["n_offset_by_axis"][axis] = int(off.sum())
+    summary["n_offset"] = int(any_offset.sum())
+    return summary
+
+
 def _git_commit(project_root: str) -> str:
     try:
         out = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project_root, stderr=subprocess.DEVNULL, timeout=3)
@@ -1477,6 +1508,18 @@ def main() -> None:
                 "re-run them with fewer workers per node or more memory to recover."
             )
 
+        snap_summary = atmosphere_snap_summary(params, param_name_list)
+        if snap_summary["n_offset"]:
+            max_abs = ", ".join(f"{k}={v:g}" for k, v in snap_summary["max_abs"].items())
+            print(
+                f"NOTE: {snap_summary['n_offset']}/{snap_summary['n_rows']} row(s) were synthesised on a "
+                f"MARCS atmosphere offset from the requested parameters (largest |offset|: {max_abs}; "
+                f"rows per axis: {snap_summary['n_offset_by_axis']}). Expected for nearest-mode grids "
+                "off the MARCS nodes; a large offset means a missing MARCS model was replaced by a "
+                "distant one. Limit it with turbospectrum.model_atmosphere.max_snap.",
+                file=sys.stderr,
+            )
+
         param_units: Dict[str, str] = {}
         for name in param_name_list:
             if name in {"teff", "marcs_teff"}:
@@ -1531,6 +1574,7 @@ def main() -> None:
             "dropped_status_counts": dropped_status_counts,
             "dropped_messages_sample": dropped_messages,
             "input_hash": input_hashes[0] if input_hashes else "",
+            "atmosphere_snap_summary": snap_summary,
         }
         attrs_payload.update({str(k): str(v) for k, v in contract_provenance.items()})
         root_out.attrs.update(attrs_payload)
