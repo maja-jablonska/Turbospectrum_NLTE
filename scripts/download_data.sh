@@ -13,13 +13,14 @@ usage() {
     echo ""
     echo "Options:"
     echo "  --atmospheres <type>   Download model atmospheres. <type> can be 'MARCS', 'STAGGER', or 'all'."
-    echo "  --nlte-atoms <atoms>   Download NLTE data. <atoms> is a space-separated list (e.g., 'O Mg Si')."
-    echo "                         Use 'all' to download data for all available atoms."
+    echo "  --nlte-atoms <El...>   Download whole 1D MARCS NLTE grids + model atoms for these elements"
+    echo "                         (e.g. 'Fe Mg'; 'all' for every element). 2-27 GB per element, kept zipped."
+    echo "                         For a grid of spectra, scripts/fetch_nlte_departures.py is usually enough."
     echo "  --linelists            Download the recommended line lists."
     echo "  --gold-sample          Download the gold sample dataset (configurable via GOLD_SAMPLE_URL/GOLD_SAMPLE_PATH)."
     echo "  --output-dir <path>    Base directory for all downloaded files (default: <project>/input_files)."
     echo "  --force                Re-download files even if a previous run completed successfully."
-    echo "  --all                  Download all available default files."
+    echo "  --all                  Download atmospheres and line lists (not NLTE grids)."
     echo "  -h, --help             Display this help message."
 }
 
@@ -291,24 +292,88 @@ download_stagger() {
     echo "STAGGER atmospheres extraction complete."
 }
 
-# Download NLTE data (model atoms + departure grids from /dep-grids/)
+# Download whole NLTE grids for the listed elements (or 'all') from /dep-grids/<El>/.
+# Per element: the 1D MARCS departure grid (.bin.zip, 1.7-27 GB) and its auxData index
+# go to $NLTE_GRID_PATH/<El>/, the model atom(s) to $NLTE_ATOM_PATH/. The grids stay
+# zipped: fetch_nlte_departures.py / setup_nlte.py --grid-dir read the zip directly.
+# The 3D STAGGER grids are skipped unless NLTE_INCLUDE_3D=true.
+# Most users want scripts/fetch_nlte_departures.py instead, which streams only the
+# models of a parameter box (a few hundred MB) without keeping the grid.
 download_nlte() {
-    echo "Downloading NLTE data..."
-    echo "Model atoms will be saved to: $NLTE_ATOM_PATH"
-    echo "Departure coefficient grids will be saved to: $NLTE_GRID_PATH"
-
-    local status=0
-    # Model atoms (atom.*) and departure grids (NLTEgrid*, auxData*) are
-    # colocated under per-element subdirectories on the share.
-    download_keeper_dir "/dep-grids/" "$NLTE_ATOM_PATH" "NLTE model atoms" "atom.*" || status=1
-    download_keeper_dir "/dep-grids/" "$NLTE_GRID_PATH" "NLTE departure grids" "NLTEgrid*,auxData*" || status=1
-
-    if [ $status -eq 0 ]; then
-        echo "NLTE data download complete."
-    else
-        echo "NLTE data download completed with warnings; re-run to fetch any missing files."
+    local elements=("$@")
+    if [ "${#elements[@]}" -eq 0 ]; then
+        echo "Error: --nlte-atoms needs element symbols (e.g. 'Fe Mg') or 'all'."
+        return 1
+    fi
+    if [ "${elements[0]}" = "all" ]; then
+        local listing
+        listing=$(curl -sL "${KEEPER_API}?path=/dep-grids/") || return 1
+        read -r -a elements <<< "$(python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+print(' '.join(x['folder_name'] for x in d.get('dirent_list', []) if x.get('is_dir') and x['folder_name'] != 'CH'))
+" <<< "$listing")"
     fi
 
+    local accept="atom.*,auxData_*MARCS*,NLTEgrid*MARCS*"
+    if [ "${NLTE_INCLUDE_3D:-false}" = "true" ]; then
+        accept="atom.*,auxData_*,NLTEgrid*"
+    fi
+
+    local status=0 el
+    for el in "${elements[@]}"; do
+        local listing entries
+        listing=$(curl -sL "${KEEPER_API}?path=/dep-grids/${el}/" 2>/dev/null)
+        entries=$(python3 -c "
+import fnmatch, json, sys
+try:
+    d = json.loads(sys.stdin.read())
+except ValueError:
+    sys.exit(1)
+pats = [p.strip().lower() for p in sys.argv[1].split(',')]
+for x in d.get('dirent_list', []):
+    if x.get('is_dir'):
+        continue
+    name = x['file_name']
+    if 'stagger' in name.lower() and sys.argv[2] != 'true':
+        continue
+    if any(fnmatch.fnmatch(name.lower(), p) for p in pats):
+        print(name + '\t' + x['file_path'] + '\t' + str(x.get('size', 0)))
+" "$accept" "${NLTE_INCLUDE_3D:-false}" <<< "$listing") || { echo "Error: no NLTE folder for '${el}' on the share."; status=1; continue; }
+        if [ -z "$entries" ]; then
+            echo "Error: nothing to download for '${el}'."; status=1; continue
+        fi
+
+        local total
+        total=$(awk -F'\t' '{s += $3} END {printf "%.1f", s / 1e9}' <<< "$entries")
+        echo "NLTE ${el}: ${total} GB -> ${NLTE_GRID_PATH}/${el}/ (atoms -> ${NLTE_ATOM_PATH}/)"
+
+        local name path size dest
+        while IFS=$'\t' read -r name path size; do
+            [ -z "$name" ] && continue
+            if [[ "$name" == atom.* ]]; then
+                dest="${NLTE_ATOM_PATH}/${name}"
+            else
+                dest="${NLTE_GRID_PATH}/${el}/${name}"
+            fi
+            mkdir -p "$(dirname "$dest")"
+            if [ -f "$dest" ] && [ "$(wc -c < "$dest")" -eq "$size" ] && [ "$FORCE_DOWNLOAD" = false ]; then
+                continue
+            fi
+            echo "  $name ($(awk -v b="$size" 'BEGIN {printf "%.2f", b / 1e9}') GB)"
+            if ! wget -q --show-progress --continue -O "$dest" "${KEEPER_DL}?p=${path}&dl=1"; then
+                echo "  Warning: failed to download $name (re-run to resume)"
+                status=1
+            fi
+        done <<< "$entries"
+    done
+
+    if [ $status -eq 0 ]; then
+        echo "NLTE download complete. Extract departures for your grid with e.g.:"
+        echo "  python3 scripts/setup_nlte.py ${elements[*]} --grid-dir ${NLTE_GRID_PATH} --teff 4500:6500 --logg 3.5:5 --feh=-2:0.5"
+    else
+        echo "NLTE download finished with errors; re-run to fetch the missing files."
+    fi
     return $status
 }
 
@@ -318,7 +383,7 @@ download_linelists() {
 }
 
 # Download gold sample dataset.
-# Note: use download_gold_sample.py for ESO archive spectra;
+# Note: use scripts/download_gold_sample.py for ESO archive spectra;
 # this option is for pre-packaged gold sample bundles if hosted on Keeper.
 download_gold_sample() {
     if [ -d "$GOLD_SAMPLE_PATH" ] && [ "$(ls -A "$GOLD_SAMPLE_PATH" 2>/dev/null)" ]; then
@@ -326,8 +391,8 @@ download_gold_sample() {
             return 0
         fi
     fi
-    echo "Gold sample: use download_gold_sample.py for ESO archive spectra."
-    echo "  python download_gold_sample.py --output $GOLD_SAMPLE_PATH"
+    echo "Gold sample: use scripts/download_gold_sample.py for ESO archive spectra."
+    echo "  python scripts/download_gold_sample.py --output $GOLD_SAMPLE_PATH"
     return 0
 }
 
@@ -370,14 +435,15 @@ while [[ "$#" -gt 0 ]]; do
             shift
             ;;
         --nlte-atoms)
-            # The script will download all NLTE data regardless of the specific atoms listed
-            # to ensure all necessary files are present.
-            download_nlte
-            # Shift past the list of atoms
+            # Collect the element list (space-separated words, or one quoted string).
             shift
+            nlte_elements=()
             while [[ "$#" -gt 0 && ! "$1" =~ ^-- ]]; do
+                read -r -a _words <<< "$1"
+                nlte_elements+=("${_words[@]}")
                 shift
             done
+            download_nlte "${nlte_elements[@]}"
             continue
             ;;
         --linelists)
@@ -389,8 +455,9 @@ while [[ "$#" -gt 0 ]]; do
         --all)
             download_marcs
             download_stagger
-            download_nlte
             download_linelists
+            echo "NLTE data is not part of --all (whole grids are 2-27 GB per element)."
+            echo "Fetch what your grid needs with scripts/fetch_nlte_departures.py, or use --nlte-atoms <El...>."
             ;;
         -h|--help)
             usage

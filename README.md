@@ -1,30 +1,96 @@
-# TurbospectrumNLTE (aka Turbospectrum2020)
-Public
+# Turbospectrum NLTE + ML grid pipeline
 
-Synthetic stellar spectra calculator LTE / NLTE
+[![tests](https://github.com/maja-jablonska/Turbospectrum_NLTE/actions/workflows/tests.yml/badge.svg)](https://github.com/maja-jablonska/Turbospectrum_NLTE/actions/workflows/tests.yml)
 
-Bertrand Plez
-LUPM, Montpellier University, France
+A config-driven, restartable Python pipeline around the **Turbospectrum** LTE/NLTE
+radiative-transfer code, for generating **large synthetic stellar spectral grids**
+(10^4 to 10^6 spectra) for machine-learning emulators and training sets.
 
-in collaboration with Jeff Gerber, Ekaterina Magg, and Maria Bergemann
+> [!IMPORTANT]
+> **This is a utility wrapper. All the physics is Turbospectrum.** Every spectrum this pipeline produces is
+> computed by Turbospectrum (Bertrand Plez et al.); the wrapper only prepares inputs, runs the code many times and
+> collects the results. **If you use it, cite the original Turbospectrum papers**: Alvarez & Plez (1998),
+> Plez (2012) and, for NLTE and this version of the code, Gerber et al. (2023), plus the line lists, model
+> atmospheres and NLTE model atoms your configuration uses. Full list in [Citing](#citing).
 
-The next version of TS (Turbospectrum), with NLTE capabilities.
-In order to compute NLTE stellar spectra, additional data is needed.
-See documentation in DOC folder
+What the wrapper adds on top of Turbospectrum:
 
-A wrapper can be found there: 
-https://github.com/EkaterinaSe/TurboSpectrum-Wrapper/
-and another one there:
-https://github.com/JGerbs13/TSFitPy
+- **One config file per grid.** Latin-hypercube (ML) or regular Cartesian sampling, wavelength window,
+  LTE/NLTE switch, line lists, atmospheres and outputs all come from one JSON file, and that config's
+  hash goes into the output provenance.
+- **Shard-first, resumable synthesis.** The grid is split into independent shards that can run on a laptop,
+  a workstation pool or an HPC array job. Interrupted runs resume only the missing shards, and every write is
+  atomic (temp file + rename).
+- **ML-ready output.** Spectra go into a chunked Zarr store with parameters, wavelengths, provenance
+  (config hash, git SHA, line list / atmosphere identifiers) and an `index.parquet` lookup table.
+  Rechunking/splitting tools and a JAX dataloader are included.
+- **Validation before merge.** Shard completeness, wavelength consistency and NaN checks fail loudly.
+- **MARCS atmosphere handling.** Nearest-model selection or on-the-fly interpolation, with grid-bounds warnings.
 
-Ida Hellqvist (https://github.com/littlepadawan) has developped a wrapper (TASS) that allows the automatic generation of large amounts of synthetic spectra from a grid of model atmospheres. It is available there:
-https://github.com/littlepadawan/TASS
+The Fortran code in `source/` is **Turbospectrum (v20, with NLTE)** by Bertrand Plez (LUPM, Montpellier),
+in collaboration with Jeff Gerber, Ekaterina Magg and Maria Bergemann; the upstream repository is
+[bertrandplez/Turbospectrum_NLTE](https://github.com/bertrandplez/Turbospectrum_NLTE) and its documentation is in
+`DOC/`. The Python wrapper (`scripts/`, `configs/`, `tests/`, `notebooks/`) is by Maja Jablonska.
 
-Her Bachelor thesis is available here: 
-https://uu.diva-portal.org/smash/record.jsf?pid=diva2:1880829
+> **Status:** used in production for HARPS-range FGK(M) grids on NCI Gadi (PBS). Local runs work on
+> Linux/macOS. PBS templates for Gadi live in `examples/gadi/`; other schedulers (e.g. Slurm) can
+> drive the same per-shard command, see [HPC on other clusters](#hpc-on-other-clusters).
 
-Molecular line lists can be found at: 
-https://box.in2p3.fr/s/Sn72KPCmC8rYQqa
+## Quickstart (local, about 10 minutes)
+
+```bash
+git clone https://github.com/maja-jablonska/Turbospectrum_NLTE.git && cd Turbospectrum_NLTE
+python -m pip install -r requirements-dev.txt     # Python >= 3.11
+make -C exec-gf all                               # needs gfortran; builds babsma_lu, bsyn_lu
+make -C interpolator                              # MARCS interpolator (for atmosphere interpolation)
+./scripts/download_data.sh --atmospheres MARCS --linelists
+python scripts/pipeline_from_config.py --config configs/pipeline/config_quickstart.example.json
+```
+
+That synthesizes 8 spectra over 8500-8570 A into `runs/quickstart/outputs/zarr/synthesized_spectra.zarr`.
+For a real grid, copy `config_pipeline.example.json` and follow the [Setup Guide](#setup-guide).
+
+**Tutorials:** [`notebooks/tutorials/`](notebooks/tutorials/) has executed notebooks. *Your first grid* covers sampling, output, line-list coverage and why to interpolate atmospheres. *From grid to emulator* covers checks, ML layout, JAX dataloaders and training a small MLP. *NLTE spectra* covers fetching departure coefficients and LTE vs NLTE on the same grid.
+
+```python
+import zarr
+z = zarr.open("runs/quickstart/outputs/zarr/synthesized_spectra.zarr", mode="r")
+z["flux"].shape, z["wavelength"][:5], list(z["param_names"][:])
+```
+
+## Citing
+
+**Cite Turbospectrum, not (only) this wrapper.** The spectra are Turbospectrum's; this repository is a utility
+that runs it at scale. Following the Credits section of the Turbospectrum documentation
+(`DOC/Turbospectrum_v20_Documentation_v6.pdf`), please cite:
+
+**The code**
+- Alvarez, R. & Plez, B. 1998, A&A, 330, 1109
+- Plez, B. 2012, *Turbospectrum: Code for spectral synthesis*, Astrophysics Source Code Library, ascl:1205.004
+- Gerber, J. M., Magg, E., Plez, B., et al. 2023, A&A, 669, A43: NLTE in Turbospectrum (v20), the version included here
+
+**The data your configuration uses**
+- Line lists: the Gaia-ESO line list, Heiter, U., Lind, K., Bergemann, M., et al. 2021, A&A, 645, A106, with the
+  updates described in Magg, E., Bergemann, M., Serenelli, A., et al. 2022, A&A, 661, A140; VALD (Ryabchikova, T.,
+  Piskunov, N., Kurucz, R. L., et al. 2015, Phys. Scr., 90, 054005); and the original sources of the atomic and
+  molecular data (Turbospectrum documentation, Sec. 6.2)
+- Model atmospheres: MARCS, Gustafsson, B., Edvardsson, B., Eriksson, K., et al. 2008, A&A, 486, 951
+- NLTE: the model atom and departure-coefficient papers for each element you treat in NLTE (H, O, Na, Mg, Si, Ca,
+  Ti, Mn, Fe, Co, Ni, Sr, Ba, ...), listed in the documentation's Credits section and collected, ready for LaTeX,
+  in `DOC/public-ref-NLTE-TS.bib`
+
+**This wrapper** (optional, as software you used): see `CITATION.cff`. GitHub's "Cite this repository" button
+deliberately shows Gerber et al. (2023) as the preferred citation; the file also holds the wrapper's own
+metadata and the other papers above.
+
+## Related wrappers
+
+- TSFitPy (spectral fitting): https://github.com/JGerbs13/TSFitPy
+- TurboSpectrum-Wrapper: https://github.com/EkaterinaSe/TurboSpectrum-Wrapper/
+- TASS (grid generation by Ida Hellqvist): https://github.com/littlepadawan/TASS,
+  thesis: https://uu.diva-portal.org/smash/record.jsf?pid=diva2:1880829
+
+Molecular line lists: https://box.in2p3.fr/s/Sn72KPCmC8rYQqa. NLTE documentation is in `DOC/`.
 
 ## Setup Guide
 
@@ -33,10 +99,10 @@ End-to-end, from a fresh clone to a synthesized spectra store. Each step links t
 ### 0. Prerequisites
 
 - A Fortran compiler: `gfortran` (default), or Intel `ifort` / `ifx`.
-- Python 3.10+ with the pipeline dependencies:
+- Python 3.11+ with the pipeline dependencies:
   ```bash
-  pip install numpy zarr numcodecs polars pytest
-  # optional extras: "jax[cpu]" (training dataloader), pandas/pyarrow
+  python -m pip install -r requirements-dev.txt
+  # optional extras: requirements-flax-ml.txt (JAX training stack), astropy/pyvo (survey downloaders)
   ```
 
 ### 1. Build the Fortran binaries
@@ -46,14 +112,14 @@ cd exec-gf && make all        # builds babsma_lu and bsyn_lu in exec-gf/
 # Intel alternatives: exec-intel (ifort) or exec-ifx (ifx)
 ```
 
-The model-atmosphere interpolator builds separately — see `interpolator/readme`.
+The model-atmosphere interpolator builds with `make -C interpolator` (needed for `model_atmosphere.selection: "interpolate"`). See `interpolator/readme` for the other interpolators.
 
 ### 2. Download input data
 
 Model atmospheres, line lists, and (optionally) NLTE data:
 
 ```bash
-./scripts/download_data.sh --all         # or pick parts: --atmospheres MARCS / --linelists / --nlte-atoms all
+./scripts/download_data.sh --all         # atmospheres + line lists; or pick parts: --atmospheres MARCS / --linelists
 ```
 
 See [Downloading Data](#downloading-data) for all options. Files land under `input_files/` and `DATA/`.
@@ -69,7 +135,7 @@ cp configs/pipeline/config_pipeline.example.json configs/pipeline/config_pipelin
 | Section | What to set |
 |---|---|
 | `grid` | `sampling` mode (see below), the wavelength window (`synthesis.lam_min/lam_max/lam_step`), `output_mode` (`Flux`/`Intensity`), and the `io` compression block. |
-| `turbospectrum` | `paths.model_atmosphere_path` / `paths.linelist_path` / `paths.linelist_files`, compiler (`gf`/`intel`). For NLTE just set `grid.synthesis.calculation_mode: "NLTE"` (the single switch — see [NLTE Quickstart](#nlte-quickstart)); `nlte.enabled` + the info file are derived. |
+| `turbospectrum` | `paths.model_atmosphere_path`, the line lists (`paths.linelist_files: "auto"`, see [Line lists](#line-lists)), compiler (`gf`/`intel`). For NLTE just set `grid.synthesis.calculation_mode: "NLTE"` (the single switch — see [NLTE Quickstart](#nlte-quickstart)); `nlte.enabled` + the info file are derived. |
 | `outputs` | Just `run_root` — all grid/spectra paths default to `outputs/...` under it. |
 | `runtime` | `workers` (null = auto), `chunk_rows`, optional `scratch`. |
 
@@ -78,6 +144,73 @@ Conventions that keep configs consistent:
 - **Paths**: set `run_root` once; leave output paths to their defaults (`_DEFAULT_OUTPUT_PATHS` in `scripts/pipeline_from_config.py`). Override a single key only when you need to deviate.
 - **Compression**: use the grouped `grid.io` block (`csv_compression`, `csv_compression_level`, `zarr_chunks`, `zarr_compressor`). It is read identically by every grid path; omit it to accept the `zstd` defaults.
 - **Comments**: any key starting with `_` is documentation and is stripped before use.
+
+#### Line lists
+
+```json
+"paths": { "linelist_path": "input_files/linelists", "linelist_files": "auto", "molecules": true }
+```
+
+| key | default | meaning |
+|---|---|---|
+| `linelist_files` | (none) | `"auto"`, or an explicit list of files / globs / directories relative to `linelist_path` |
+| `molecules` | `false` | with `"auto"`: `true` adds every molecular list covering the window, or give name fragments, e.g. `["CH", "CN", "TiO"]` |
+| `hydrogen` | `true` | with `"auto"`: add `DATA/Hlinedata` (or the path given here), the only source of H I lines |
+| `linelist_margin` | `25` | with `"auto"`: Å added on both sides of the window when selecting and trimming |
+
+**What happens, step by step.** With `"auto"` the pipeline:
+1. scans `linelist_path` once and caches the result in `linelist_path/.cache/`, or under `run_root/tmp/linelists` if
+   that folder is read-only. Folders named `obsolete*` or `convert*` are not scanned;
+2. takes every atomic list with lines between `grid.synthesis.lam_min - margin` and `lam_max + margin`. The margin
+   matters: a strong line just outside the window still puts its wing inside. It stops with an error if two atomic
+   lists cover the same wavelengths (for example an old and a new release side by side), because bsyn would count
+   those lines twice;
+3. adds `DATA/Hlinedata`. None of the downloadable atomic lists contains hydrogen, and bsyn computes H I lines
+   (Balmer, Paschen, ... with Stark broadening) only from a line list that has them, so without it they are missing;
+4. with `molecules`, writes a copy of each molecular list cut to the same window into the cache and hands bsyn the
+   copy. They ship zipped, which bsyn cannot read; they are 2.6 GB unpacked, and bsyn reads every line of every list
+   for each star;
+5. replaces `"auto"` in the run's materialized config by the absolute paths of those files, so the run's config hash
+   and provenance (`linelist_manifest.json` in each shard, with a SHA-256 per file) refer to the actual files.
+
+With an explicit list nothing is added or removed: bsyn reads exactly the files you list.
+
+**What the pipeline tells you.** Every synthesis run (with `"auto"` or an explicit list) prints a table of *every*
+line list in `linelist_path`, whether bsyn reads it, and why, and saves it as `run_root/linelists_used.txt` and
+`run_root/linelists_used.json`. For the quickstart window:
+
+```text
+Line lists for 8500-8570 A, from linelist_files = "auto"
+  folder: .../input_files/linelists
+  files are chosen on 8475-8595 A (the window +/- 25 A margin for line wings)
+  used  kind       lines in 8500-8570  file                                              covers [A]            why
+  YES   atomic                  1,126  nlte_only_ges_linelist_4sep2026.txt               4750-6850, 8500-8950  atomic lines in the window
+  YES   atomic                      0  vald_8000_8500_and_8950_9800_nlte_4sep_2026.txt   8000-8500, 8950-9800  none in the window, 1,593 in the margin (wings of lines just outside)
+  YES   hydrogen                    2  DATA/Hlinedata                                    921-75004             H I lines (Balmer, Paschen, ...); no atomic list has them
+  no    atomic                      0  vald_3700_4750_nlte_4sep2026.txt                  3700-4750             no lines in the window
+  no    atomic                      0  vald_6850_8000_nlte_4sep2026.txt                  6850-8000             no lines in the window
+  no    molecular             282,264  27 lists in molecules-420-920nm                                         molecules are off ("molecules": true adds them); 21 of them have lines in the window
+  folders not scanned: convert_lte_to_nlte, obsolete_linelists
+  -> bsyn reads 3 files (1,128 lines in the window)
+```
+
+Read it as: `YES` rows are what bsyn reads; `no` rows say why a file is left out. Lines are counted inside the
+window itself, so a list used only for the margin shows 0 there and says so. With an explicit list the same table
+marks files you did not list that have lines in the window, and `WARNING` lines follow the table when part of the
+window has no atomic lines (naming the file that covers it) or when no listed file has hydrogen. The `.json` file
+holds the same information per file (`used`, `reason`, `lines_in_window`, `bsyn_reads`: the path bsyn opens, which
+for molecules is the trimmed copy).
+
+Before a run, see what a directory holds and what a window would get:
+
+```bash
+python3 scripts/linelists.py                                  # coverage of every list
+python3 scripts/linelists.py --range 8480 8580                # the table above for any window
+python3 scripts/linelists.py --range 8480 8580 --molecules    # ... with molecules, one row per list
+```
+
+`"auto"` is expanded by `pipeline_from_config.py` and by `spectrum_api.synthesize_spectrum`, where it is also the
+default. Calling `run_turbospectrum.py` directly needs explicit files.
 
 For specialized starting points: regular Cartesian grids → `config_regular_grid.example.json`; minimal NLTE (single switch) → `config_nlte_minimal.example.json`; NLTE Fe with per-abundance ASCII departures → `config_regular_grid_nlte_fe.example.json`; intensity (mu) runs → `config_regular_grid_nlte_fe_intensity.example.json`. The full annotated schema lives in `configs/synthesis/config_sample_comprehensive.json`.
 
@@ -107,41 +240,73 @@ Load one spectrum by parameters with `scripts/lazy_spectrum_loader.py`, or strea
 
 NLTE is a **single switch**: set `grid.synthesis.calculation_mode: "NLTE"` and the pipeline turns on `nlte.enabled` and defaults the species map (`DATA/SPECIES_LTE_NLTE.dat`) for you — you no longer keep two flags in sync.
 
-You don't have to download data or hand-write any of this. The fast path:
+**Recommended path (verified end to end in [Tutorial 3](notebooks/tutorials/03_nlte_grid.ipynb)):** fetch departure
+coefficients for only the MARCS models your grid uses, then point an `nlte_ascii_departures` block at them.
 
 ```bash
-# 1. Download the NLTE data AND generate a matching DATA/SPECIES_LTE_NLTE.dat
-#    (the shipped one points at an HPC path; this writes one for YOUR machine,
-#     backing up any existing file). Restrict NLTE species with --nlte Fe Mg ...
-python3 scripts/setup_nlte.py
+# 1. Departures for your parameter box: streams the element's grid once, keeps only the selected models
+#    (Fe example: ~1.6 GB streamed, ~30 MB written; the full Fe grid is 4.2 GB, Ti's is 27 GB zipped)
+python3 scripts/fetch_nlte_departures.py Fe --teff 4500:6500 --logg 2:5 --feh=-2:0.5 --turb 02 --dry-run
+python3 scripts/fetch_nlte_departures.py Fe --teff 4500:6500 --logg 2:5 --feh=-2:0.5 --turb 02
 
-# 2. Generate a ready-to-run pipeline config (runs the preflight for you)
-python3 scripts/init_nlte_config.py --output configs/pipeline/config_nlte.json
-#    --workflow ascii --ascii-dir <dir>  for ASCII per-abundance departures instead
+# 2. In your pipeline config: grid.synthesis.calculation_mode = "NLTE", plus
+#    "nlte_ascii_departures": {"directory": "input_files/nlte_data/ascii/Fe", "species": "Fe",
+#                              "abundance_column": "feh", "abundance_scale": "relative", "match": "nearest"}
+#    The Fe model atom and species map ship in DATA/. NLTE grids sit on MARCS nodes
+#    (atmosphere interpolation is not supported with NLTE).
 
-# 3. Run (the same preflight runs automatically before synthesis)
-python3 scripts/pipeline_from_config.py --config configs/pipeline/config_nlte.json
+# 3. Check, then run
+python3 scripts/validate_nlte_config.py --config configs/pipeline/my_nlte.json
+python3 scripts/pipeline_from_config.py --config configs/pipeline/my_nlte.json
 ```
 
-Prefer to do it by hand? Copy the annotated template `configs/pipeline/config_nlte_minimal.example.json`, point the two path headers in `DATA/SPECIES_LTE_NLTE.dat` at your downloaded `input_files/nlte_data/{model_atoms,departure_grids}`, then check it before a long run:
+Several elements at once (each gets its own departure directory and species map; one element is NLTE per run):
 
 ```bash
-./scripts/download_data.sh --nlte-atoms all
-python3 scripts/validate_nlte_config.py --config configs/pipeline/config_nlte_minimal.json
+python3 scripts/setup_nlte.py Fe Mg Ca --teff 4500:6500 --logg 3.5:5 --feh=-2:0.5 --turb 02
 ```
 
-Two NLTE workflows share this one mental model:
+For elements other than Fe the script also downloads the model atom and writes
+`input_files/nlte_data/species_maps/SPECIES_LTE_NLTE_<El>.dat`. It prints the `nlte_info_file` line to add, and the
+grid needs a `[X/Fe]` column named after the element (e.g. `mg` in `grid.abundances`).
 
-- **Binary departure grids** (the default) — selected via the `nlte_info_file` species map; what `--nlte-atoms` downloads and what `setup_nlte.py` configures.
-- **ASCII per-abundance departures** — built by *exporting* the binary grids to per-model ASCII files (the `_abu±X.XXX` files keyed by abundance), then pointed at by an `nlte_ascii_departures` block (top level or under `grid`). Generate them in the same step:
+#### Depth-scale tolerance: `turbospectrum.nlte.tau_tolerance_dex` (default **0.001 dex**, on unless you change it)
 
-  ```bash
-  python3 scripts/setup_nlte.py --ascii-export   # also writes per-species dirs under DATA/DEP/nlte_departures_ascii/<El>/
-  ```
+Some published departure files were computed on a slightly different version of the MARCS model they are named
+after. Their log τ₅₀₀₀ differs from the model's by a few 10⁻⁴ dex at some depths. The Fe file for
+`s5500_g+2.0_m1.0_t02` at [Fe/H] 0 is off by up to 3.0×10⁻⁴ dex at 42 of its 56 depths, for example. `bsyn` itself
+accepts only a relative difference of 10⁻⁵ in τ (about 4×10⁻⁶ dex) and otherwise stops with "tau scales differ in
+model atmos and in departure coefficient file".
 
-  Point the config at the per-species directory (e.g. `…/Fe`); see `config_regular_grid_nlte_fe.example.json`. The export tool itself is `scripts/export_nlte_grid_ascii.py` if you need to run it standalone.
+The pipeline applies this rule per star:
 
-The pre-synthesis preflight runs in both `pipeline_from_config.py` and `synthesize_regular_grid.py`; bypass it with `--skip-nlte-preflight`.
+| max \|Δ log τ₅₀₀₀\| between departure file and model | what happens |
+|---|---|
+| within `bsyn`'s own 10⁻⁵ check | file used as is |
+| ≤ `tau_tolerance_dex` (default 0.001) | a cached copy gets the model's log τ₅₀₀₀ column; the departure coefficients are unchanged; a warning naming the file and offset is logged |
+| > `tau_tolerance_dex` | the star fails with the offset in the message and is dropped and reported by the merge |
+
+0.001 dex is a 0.23% shift in τ, far smaller than the depth spacing of a MARCS model (about 0.1–0.2 dex in log τ).
+The source files are never modified. To change the tolerance, or set it to 0 to keep `bsyn`'s strict check:
+
+```json
+"turbospectrum": { "nlte": { "tau_tolerance_dex": 0 } }
+```
+
+If your config builds on a base file (`turbospectrum.config`), put the same block under `turbospectrum.overrides`.
+
+#### Whole grids
+
+If you need complete grids (e.g. to serve many projects), `./scripts/download_data.sh --nlte-atoms Fe Mg`
+downloads only the listed elements' 1D MARCS grid, index and model atom (2-27 GB per element, kept zipped; the
+sizes are printed first), and `setup_nlte.py ... --grid-dir input_files/nlte_data/departure_grids` then extracts
+your box from them without streaming.
+
+About the species map's `'binary'` entries: Turbospectrum's own NLTE switch reads *one* departure file per species,
+the same for every star, which is only right for a single-atmosphere run. For grids use the per-star ASCII workflow
+above (`nlte_ascii_departures`), which is what every example and tutorial in this repo does.
+
+The pre-synthesis preflight runs in `pipeline_from_config.py`; bypass it with `--skip-nlte-preflight`.
 
 ## Downloading Data
 
@@ -172,10 +337,9 @@ Then, run the script with one of the following options:
     ./scripts/download_data.sh --atmospheres STAGGER
     ```
 
-*   **Download NLTE data:**
+*   **Download whole NLTE grids** (2-27 GB per element; for a grid of spectra `scripts/fetch_nlte_departures.py` is usually all you need):
     ```bash
-    # Download all NLTE data
-    ./scripts/download_data.sh --nlte-atoms all
+    ./scripts/download_data.sh --nlte-atoms Fe Mg     # or 'all'; NLTE_INCLUDE_3D=true adds the STAGGER grids
     ```
 
 *   **Download line lists:**
@@ -326,6 +490,22 @@ Override or silence the check from the config:
 "marcs_bounds": { "teff": {"min": 3000, "max": 7500} }
 ```
 
+#### Limiting the nearest-atmosphere snap
+
+Inside the envelope the MARCS grid still has holes (missing or unconverged models, e.g. no 6500 K, log g 2.0,
+[Fe/H] 0.0 model at t02). In `nearest` mode such a star is silently synthesised on the closest model that does exist,
+which can sit at another metallicity. Each row records the atmosphere actually used (`marcs_teff`, `marcs_logg`,
+`marcs_fe_h`), and the merge prints how many rows are offset and by how much (also stored as the
+`atmosphere_snap_summary` attr). To reject such rows instead, cap the offset per axis:
+
+```json
+"turbospectrum": { "model_atmosphere": { "max_snap": { "teff": 125, "logg": 0.25, "feh": 0.125 } } }
+```
+
+Rows beyond the cap fail with the offending axis in the message and are dropped and reported by the merge
+(`dropped_global_index`). `{"teff": 0, "logg": 0, "feh": 0}` demands an exact MARCS node, which is what an NLTE grid
+on MARCS nodes wants. `max_snap` does not apply to `selection: "interpolate"`, where the atmosphere sits at the request.
+
 `marcs_bounds` overrides only the axes you list (e.g. to match a sub-grid you actually have on disk); unlisted axes keep their defaults.
 
 #### JAX dataloader for spectra training
@@ -442,7 +622,6 @@ The repository now uses one shared shard-layout rule across the PBS wrappers via
 
 - `SHARD_COUNT` means “split the dataset into this many shards”.
 - `ROWS_PER_SHARD` means “target this many rows per shard”.
-- `CHUNK_ROWS` in `rechunk_array_example.pbs` is the rechunking equivalent of `ROWS_PER_SHARD`.
 - `chunk_rows` in pipeline config or synthesis scripts controls Zarr storage chunking, not how many PBS shards/jobs run.
 
 The wrappers resolve the missing value with ceiling division:
@@ -452,11 +631,10 @@ rows_per_shard = ceil(row_count / shard_count)
 shard_count    = ceil(row_count / rows_per_shard)
 ```
 
-If both are supplied, they must cover the full dataset. If neither is supplied:
+If both are supplied and `SHARD_COUNT × ROWS_PER_SHARD` is short of the row count, `SHARD_COUNT` wins and `ROWS_PER_SHARD` is raised to cover every row (with a warning). If neither is supplied:
 
-- `rechunk_array_example.pbs` defaults to `CHUNK_ROWS=1500`
-- `turbospectrum_pipeline_example.pbs` (the single script for both LHS and regular grids) reads `runtime.shard_count` / `runtime.rows_per_shard` from config, or `SHARD_COUNT` / `ROWS_PER_SHARD` from the environment
-- `turbospectrum_example_array.pbs` requires one of `SHARD_COUNT` or `ROWS_PER_SHARD`
+- `examples/gadi/turbospectrum_pipeline_example.pbs` (the single script for both LHS and regular grids) reads `runtime.shard_count` / `runtime.rows_per_shard` from config, or `SHARD_COUNT` / `ROWS_PER_SHARD` from the environment
+- in array mode (`qsub -J 0-(N-1)`) the pipeline script infers `SHARD_COUNT=N` from the submitted range and fails if it cannot
 
 You can preview the resolved layout before submitting:
 
@@ -475,14 +653,15 @@ SHARD_COUNT=10
 ARRAY_RANGE=0-9
 ```
 
-For rechunking on PBS, you can now submit from the login node with `bash` and let the script compute and submit the correct array itself:
+For rechunking on PBS, run the wrapper with `bash` on a login node; it submits
+init -> an array of `TASKS` -> finalize, chained with `afterok`, all writing into one
+final store (`scripts/rechunk_zarr.py`):
 
 ```bash
-INPUT_ZARR=/g/data/y89/mj8805/your_input.zarr \
-OUTPUT_DIR=/scratch/mk27/$USER/harps2_rechunked \
-SHARD_COUNT=10 \
-PYTHON=$(which python) \
-bash rechunk_array_example.pbs
+INPUT_ZARR=/g/data/$PROJECT/$USER/your_input.zarr \
+OUTPUT_ZARR=/scratch/$PROJECT/$USER/harps2_ml.zarr \
+TASKS=10 \
+bash examples/gadi/rechunk_array_example.pbs
 ```
 
 For synthesis array jobs, compute the layout first or set the matching `-J` range yourself:
@@ -492,9 +671,9 @@ python3 scripts/resolve_shard_layout.py \
   --zarr-path runs/local-dev/outputs/grids/parameter_grid.zarr \
   --rows-per-shard 128
 
-qsub -J 0-9 -v CONFIG_PATH=configs/pipeline/config_pipeline.json,SHARD_COUNT=10 turbospectrum_example_array.pbs
+qsub -J 0-9 -v CONFIG_PATH=configs/pipeline/config_pipeline.json,SHARD_COUNT=10 examples/gadi/turbospectrum_pipeline_example.pbs
 
-qsub -J 0-9 -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,SHARD_COUNT=10,WORKERS=32 turbospectrum_pipeline_example.pbs
+qsub -J 0-9 -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,SHARD_COUNT=10,WORKERS=32 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 The array wrappers now log `ROW_COUNT`, `ROWS_PER_SHARD`, `SHARD_COUNT`, and `ARRAY_RANGE` so it is obvious how the grid is being split before any synthesis work starts.
@@ -582,80 +761,129 @@ For integration-level validation (config parsing, grid generation, optional sing
 On Gadi:
 
 ```bash
-qsub scripts/test_pipeline_gadi.pbs
+qsub examples/gadi/test_pipeline_gadi.pbs
 # or with overrides:
-qsub -v PROJECT=mk27,MAMBA_ENV_NAME=astro,CONFIG_PATH=configs/pipeline/config_pipeline.json scripts/test_pipeline_gadi.pbs
+qsub -v PROJECT=<project>,MAMBA_ENV_NAME=astro,CONFIG_PATH=configs/pipeline/config_pipeline.json examples/gadi/test_pipeline_gadi.pbs
 ```
+
+## HPC on other clusters
+
+The PBS scripts in `examples/gadi/` add Gadi conveniences (jobfs staging, locking, resume bookkeeping), but the
+pipeline itself is three scheduler-agnostic commands. Any scheduler that can run an array job and a dependent
+job can drive it:
+
+```bash
+CFG=configs/pipeline/my_grid.json; N=100        # N shards
+# 1. grid only (once)
+python scripts/pipeline_from_config.py --config $CFG --skip-synthesis
+# 2. one task per shard, i = 0..N-1 (independent and idempotent; rerun any that failed)
+python scripts/pipeline_from_config.py --config $CFG --skip-grid --synthesis-mode sharded --shard-index $i --shard-count $N
+# 3. after all shards: validate + merge
+python scripts/validate_dataset.py --shard-dir <run_root>/outputs/shards --expected-shards $N   # completeness / wavelength / NaN
+python scripts/merge_spectra_shards.py --shard-dir <run_root>/outputs/shards \
+    --grid-zarr <run_root>/outputs/grids/parameter_grid.zarr --output-zarr <run_root>/outputs/zarr/synthesized_spectra.zarr
+```
+
+A Slurm sketch (untested; adapt account/partition/time):
+
+```bash
+grid=$(sbatch --parsable --wrap "python scripts/pipeline_from_config.py --config $CFG --skip-synthesis")
+shards=$(sbatch --parsable --dependency=afterok:$grid --array=0-$((N-1)) --cpus-per-task=32 \
+  --wrap "python scripts/pipeline_from_config.py --config $CFG --skip-grid --synthesis-mode sharded --shard-index \$SLURM_ARRAY_TASK_ID --shard-count $N --workers 32")
+sbatch --dependency=afterany:$shards --wrap "python scripts/merge_spectra_shards.py ..."
+```
+
+Set `OMP_NUM_THREADS=1` (and the MKL/OpenBLAS equivalents) in each task; parallelism comes from shards and
+`--workers`, not threads. Read `SYSTEM_RULES.md` and `FAILURE_MODES.md` before a large run. Contributions of tested
+Slurm/SGE templates are welcome.
+
+### Gadi (NCI) site notes
+
+The PBS scripts carry no project, queue, storage or mail directives. Pass them with
+`qsub -P <project> -q normal -l storage=scratch/<project>+gdata/<project> ...`, or export
+`PROJECT`/`QUEUE`/`STORAGE`/`MAIL` and use `scripts/submit_pipeline.sh`, which adds them to all three chained jobs.
 
 ## Main Gadi Synthesis (PBS)
 
-For long sharded production runs on Gadi, use:
+For an array-mode run, submit grid -> shard array -> finalize as one chain from a
+login node (finalize runs `afterany`, so it merges whatever finished and exits 3 if
+the merge is partial; resubmitting fills in only the missing shards):
 
 ```bash
-qsub turbospectrum_example.pbs
+scripts/submit_pipeline.sh configs/pipeline/config_harps_ml.json 500 RUN_ROOT=/scratch/$PROJECT/$USER/harps,WORKERS=48
+DRY_RUN=1 scripts/submit_pipeline.sh ...   # print the qsub commands only
+```
+
+For long sharded production runs as a single job (worker pool), use:
+
+```bash
+qsub examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Common overrides:
 
 ```bash
-qsub -v MAMBA_ENV_NAME=astro,CONFIG_PATH=configs/pipeline/config_pipeline.json,RUN_ROOT=/scratch/mk27/$USER/turbospec,WORKERS=16,ROWS_PER_SHARD=32 turbospectrum_example.pbs
+qsub -v MAMBA_ENV_NAME=astro,CONFIG_PATH=configs/pipeline/config_pipeline.json,RUN_ROOT=/scratch/$PROJECT/$USER/turbospec,WORKERS=16,ROWS_PER_SHARD=32 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Post-processing tuning overrides (optional):
 
 ```bash
-qsub -v WORKERS=32,VALIDATE_WORKERS=32,MERGE_CHUNK_ROWS=128 turbospectrum_example.pbs
+qsub -v WORKERS=32,VALIDATE_WORKERS=32,MERGE_CHUNK_ROWS=128 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Optional early-abort safety:
 
 ```bash
-qsub -v INITIAL_FAILURE_ABORT_THRESHOLD=3 turbospectrum_example.pbs
+qsub -v CONSECUTIVE_FAILURE_ABORT_THRESHOLD=3 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Behavior summary:
 - uses the one-config pipeline (`pipeline_from_config.py --synthesis-mode sharded`) for shard generation
 - reads default grid/shard/merged output paths from `outputs` in the pipeline config
 - uses `RUN_ROOT` for queue state/log/tmp directories (and as a fallback when output paths are missing)
-- validates shard completeness with `scripts/validate_dataset.py` before merge
+- validates shards (`scripts/shard_status.py` + `scripts/validate_dataset.py`) before merge; a failed validation aborts unless `ALLOW_PARTIAL_MERGE=1` (the default)
+- exit status: `0` complete merge, `3` partial merge written (`missing_models > 0`, shards kept for the next resume), `1` error
+- rows whose synthesis failed are dropped from the merge by default and recorded (`dropped_global_index`, `dropped_failed_rows`, `dropped_status_counts` attrs); this does not make the merge partial. Resume still retries them. `DROP_FAILED_ROWS=0` rejects shards with failed rows instead
 - preserves valid shard outputs across reruns and resumes only the missing shard IDs on later submissions
-- defaults to legacy one-row-per-shard scheduling unless `SHARD_COUNT` or `ROWS_PER_SHARD` is set in the environment or `runtime`
+- defaults to `ROWS_PER_SHARD=128` unless `SHARD_COUNT` or `ROWS_PER_SHARD` is set in the environment or `runtime`
 - for large grids, set `ROWS_PER_SHARD` or `runtime.rows_per_shard` to reduce per-shard startup overhead
-- use `FORCE_RESTART=1` only when you want to discard prior shard outputs and start again from scratch
+- a shard is reused on resume only if its `input_hash` (config + grid + linelist/atmosphere content) matches; changed inputs are recomputed
+- use `FORCE_RESTART=1` only when you want to discard the grid, prior shard outputs and the merged store and start again from scratch
 
 ## Regular-grid Gadi Synthesis (PBS)
 
-Regular (Cartesian) grids use the **same** `turbospectrum_pipeline_example.pbs` as LHS/ML
+Regular (Cartesian) grids use the **same** `examples/gadi/turbospectrum_pipeline_example.pbs` as LHS/ML
 grids — the grid type lives in the config (`grid.sampling: "grid"` with a `grid.axes` block),
 not in the script name. There is no separate regular-grid PBS script. Just point
 `CONFIG_PATH` at a regular-grid config:
 
 ```bash
-qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json turbospectrum_pipeline_example.pbs
+qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Single-job chunked run:
 
 ```bash
-qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,ROWS_PER_SHARD=128,WORKERS=32 turbospectrum_pipeline_example.pbs
+qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,ROWS_PER_SHARD=128,WORKERS=32 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 PBS array synthesis:
 
 ```bash
-qsub -J 0-511 -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,ROWS_PER_SHARD=128,WORKERS=32 turbospectrum_pipeline_example.pbs
+qsub -J 0-511 -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,ROWS_PER_SHARD=128,WORKERS=32 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Finalize/merge after the array completes:
 
 ```bash
-qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,FINALIZE_ONLY=1 turbospectrum_pipeline_example.pbs
+qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,FINALIZE_ONLY=1 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Generate the grid only (no synthesis/merge), e.g. to inspect it before a large run:
 
 ```bash
-qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,SKIP_SYNTHESIS=1 turbospectrum_pipeline_example.pbs
+qsub -v CONFIG_PATH=configs/pipeline/config_regular_grid.example.json,SKIP_SYNTHESIS=1 examples/gadi/turbospectrum_pipeline_example.pbs
 ```
 
 Behavior summary:
@@ -673,23 +901,23 @@ Behavior summary:
 For a very small Fe NLTE smoke test on Gadi, using the regular-grid workflow and ASCII departures, use:
 
 ```bash
-qsub turbospectrum_regular_grid_nlte_tiny_gadi.pbs
+qsub examples/gadi/turbospectrum_regular_grid_nlte_tiny_gadi.pbs
 ```
 
 Tiny PBS array version:
 
 ```bash
-qsub turbospectrum_regular_grid_nlte_tiny_array_gadi.pbs
+qsub examples/gadi/turbospectrum_regular_grid_nlte_tiny_array_gadi.pbs
 ```
 
 Finalize-only follow-up after the tiny array completes:
 
 ```bash
-qsub turbospectrum_regular_grid_nlte_tiny_finalize_gadi.pbs
+qsub examples/gadi/turbospectrum_regular_grid_nlte_tiny_finalize_gadi.pbs
 ```
 
 Notes:
-- these are thin wrappers that set a few defaults and then `exec` the unified `turbospectrum_pipeline_example.pbs`
+- these are thin wrappers that set a few defaults and then `exec` the unified `examples/gadi/turbospectrum_pipeline_example.pbs`
 - these wrappers default to `configs/pipeline/config_regular_grid_nlte_fe_tiny_gadi.json`
 - the tiny config uses 8 grid rows and defaults to `ROWS_PER_SHARD=2`, so the array job intentionally overshoots and lets extra tasks exit cleanly
 - outputs default under `/scratch/<PROJECT>/<USER>/Turbospectrum_NLTE_regular_nlte_tiny` unless you override `RUN_ROOT`
@@ -697,7 +925,7 @@ Notes:
 
 ## W&B on Gadi/HPC (MLP)
 
-W&B defaults for `wandb_agent.pbs` and `wandb_sync.pbs` are now centralized in:
+W&B defaults for `examples/gadi/wandb_agent.pbs` and `examples/gadi/wandb_sync.pbs` are now centralized in:
 
 `configs/training/wandb_hpc.env`
 

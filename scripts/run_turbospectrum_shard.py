@@ -15,6 +15,7 @@ import sys
 import time
 import warnings
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -48,8 +49,11 @@ from provenance_contract import (  # noqa: E402
     directory_manifest_sha256,
     file_sha256,
     is_meaningful_provenance_value,
+    physics_config_payload,
+    grid_columns_for_hash as _grid_columns_for_hash,
 )
 from spectrum_output import extract_flux_and_continuum, infer_flux_metadata
+from zarr_rowstore import check_shard
 from synthesis_validation import (
     SUCCESS_STATUSES,
     FailFastTracker,
@@ -271,70 +275,26 @@ def _write_string_scalar(root, name: str, value: str) -> None:
     _zc_write_string_scalar_impl(root, name, value)
 
 
+# Exit status that pipeline_from_config treats as "killed; retry with fewer workers".
+SIGKILL_EXIT_CODE = 137
+
+
 def _existing_shard_is_usable(
     path: str,
     expected_global_indices: np.ndarray,
     *,
     expected_wavelengths: np.ndarray | None = None,
+    expected_input_hash: str | None = None,
 ) -> bool:
-    try:
-        root = _open_shard(path)
-    except Exception:
-        return False
-
-    required = ("wavelength", "global_index", "flux", "status", "message")
-    if any(name not in root for name in required):
-        return False
-
-    try:
-        gidx = np.asarray(root["global_index"][:], dtype=np.int64)
-        flux = np.asarray(root["flux"][:], dtype=np.float32)
-    except Exception:
-        return False
-
-    if gidx.ndim != 1 or flux.ndim != 2 or flux.shape[0] != gidx.size:
-        return False
-
-    if not np.array_equal(gidx, expected_global_indices.astype(np.int64, copy=False)):
-        return False
-
-    # Validate that the stored wavelength grid matches the current request.
-    # Without this check, shards from a previous run with a different wavelength
-    # range at the same file path would be silently reused.
-    if expected_wavelengths is not None:
-        try:
-            wl = np.asarray(root["wavelength"][:], dtype=np.float64)
-        except Exception:
-            return False
-        if wl.size != expected_wavelengths.size:
-            return False
-        if not np.allclose(wl, expected_wavelengths, atol=1e-4):
-            return False
-
-    try:
-        statuses = [str(x).strip().lower() for x in np.asarray(root["status"][:]).tolist()]
-    except Exception:
-        return False
-
-    if len(statuses) != gidx.size:
-        return False
-    if any(status not in SUCCESS_STATUSES for status in statuses):
-        return False
-
-    if not np.all(np.isfinite(flux)):
-        return False
-
-    if "continuum" in root:
-        try:
-            continuum = np.asarray(root["continuum"][:], dtype=np.float32)
-        except Exception:
-            return False
-        if continuum.shape != flux.shape:
-            return False
-        if not np.all(np.any(np.isfinite(continuum), axis=1)):
-            return False
-
-    return True
+    reason = check_shard(
+        path,
+        expected_global_indices=expected_global_indices.astype(np.int64, copy=False),
+        expected_wavelengths=expected_wavelengths,
+        expected_attrs={"input_hash": expected_input_hash} if expected_input_hash else None,
+    )
+    if reason is not None:
+        logging.getLogger(__name__).info("Existing shard %s not reusable: %s", path, reason)
+    return reason is None
 
 
 def _finalize_zarr_store(write_path: str, final_path: str, *, logger: logging.Logger, label: str) -> None:
@@ -405,33 +365,6 @@ def _capture_environment_text() -> str:
             f"VECLIB_MAXIMUM_THREADS={os.environ.get('VECLIB_MAXIMUM_THREADS', '')}",
         ]
     )
-
-
-def _grid_columns_for_hash(grid_root) -> Dict[str, np.ndarray]:
-    keys = (
-        "teff",
-        "logg",
-        "feh",
-        "turbvel",
-        "t_value",
-        "lam_min",
-        "lam_max",
-        "lam_step",
-        "a",
-        "c",
-        "n",
-        "o",
-        "r",
-        "s",
-        "output_mode",
-        "calculation_mode",
-        "grid_version",
-    )
-    out: Dict[str, np.ndarray] = {}
-    for key in keys:
-        if key in grid_root:
-            out[key] = np.asarray(grid_root[key][:])
-    return out
 
 
 def _init_worker(config):
@@ -925,6 +858,9 @@ def main():
         cfg_data["project_root"] = project_root
 
     config = TurbospectrumConfig(**cfg_data)
+    # Hash the config as supplied, before per-attempt scratch paths are
+    # swapped in; otherwise config_hash differs for every shard and job.
+    config_hash = canonical_json_sha256(physics_config_payload(config))
     logger.info(
         "mu_sampling=%s",
         json.dumps(getattr(config, "mu_sampling", {}) or {}, sort_keys=True),
@@ -966,7 +902,6 @@ def main():
     created_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     git_commit = _git_commit(project_root)
     config_payload = dataclasses.asdict(config)
-    config_hash = canonical_json_sha256(config_payload)
     grid_definition_hash = compute_grid_definition_hash(_grid_columns_for_hash(grid))
 
     linelist_files_abs = _resolve_linelist_paths(config)
@@ -1021,8 +956,28 @@ def main():
     if (not is_meaningful_provenance_value(pipeline_version)) and is_meaningful_provenance_value(git_commit):
         pipeline_version = f"git:{git_commit[:12]}"
 
+    # Everything that determines the spectra: physics config, grid rows and
+    # the content of the linelists / atmosphere set. Resume refuses to reuse a
+    # shard whose input_hash differs (see _existing_shard_is_usable).
+    input_hash = canonical_json_sha256(
+        {
+            "config_hash": config_hash,
+            "grid_definition_hash": grid_definition_hash,
+            "linelist_sha256": linelist_sha,
+            "atmosphere_sha256": atmosphere_sha,
+        }
+    )
+
+    # run_single_synthesis reuses any existing .spec with a matching stem, and
+    # the stem does not encode linelist/atmosphere/NLTE identity. Keying the
+    # spectra dir on input_hash means a shared output_dir (--no-scratch) can
+    # never hand back a spectrum computed from different inputs.
+    config.output_dir = os.path.join(str(config.output_dir), f"inputs_{input_hash[:16]}")
+    os.makedirs(config.output_dir, exist_ok=True)
+
     contract_provenance: Dict[str, str] = {
         "config_hash": config_hash,
+        "input_hash": input_hash,
         "grid_definition_hash": grid_definition_hash,
         "git_commit": git_commit,
         "turbospectrum_version": turbospectrum_version,
@@ -1130,7 +1085,9 @@ def main():
             _expected_wl = np.linspace(_lam_min0, _lam_max0, _npts)
 
     if os.path.exists(final_path):
-        if _existing_shard_is_usable(final_path, indices, expected_wavelengths=_expected_wl):
+        if _existing_shard_is_usable(
+            final_path, indices, expected_wavelengths=_expected_wl, expected_input_hash=input_hash,
+        ):
             logger.warning("Shard output already exists and is valid — skipping.")
             return
         logger.warning("Shard output exists but is incomplete/invalid; removing and recomputing: %s", final_path)
@@ -1273,6 +1230,7 @@ def main():
     logger.info("Starting synthesis with %d workers", worker_count)
 
     tracker = FailFastTracker(threshold=args.fail_fast_after)
+    worker_pool_broken = False
     early_exit = False
 
     with ProcessPoolExecutor(
@@ -1292,6 +1250,8 @@ def main():
             except Exception as exc:  # noqa: BLE001
                 # If a worker crashes, don't abort the whole shard. Mark those rows
                 # so the output shard isn't "empty" and we have diagnostics.
+                if isinstance(exc, BrokenProcessPool):
+                    worker_pool_broken = True
                 err_msg = f"Worker crashed: {exc}"
                 logger.exception(err_msg)
                 for global_i, _row_values in task_batch:
@@ -1522,7 +1482,10 @@ def main():
             n_failures,
             args.max_failures,
         )
-        sys.exit(1)
+        # A worker killed by the kernel (usually the OOM killer) breaks the
+        # pool. Report it as SIGKILL so pipeline_from_config retries the
+        # shard with half the workers instead of failing it outright.
+        sys.exit(SIGKILL_EXIT_CODE if worker_pool_broken else 1)
 
 
 if __name__ == "__main__":

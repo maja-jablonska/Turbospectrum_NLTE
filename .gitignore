@@ -86,3 +86,30 @@ COM/contopac/*
 !turbospectrum_regular_grid_nlte_tiny_gadi.pbs
 !turbospectrum_regular_grid_nlte_tiny_array_gadi.pbs
 !turbospectrum_regular_grid_nlte_tiny_finalize_gadi.pbs
+
+# Credentials (never commit)
+.env
+*.env
+
+# Personal research notebooks / scratch data kept out of the public tree
+/*.ipynb
+/*.csv
+/*.txt
+!/requirements*.txt
+/*.json
+/*.list
+/*.dat
+/modele.sm
+/config_log*/
+/config_test*/
+/notebooks/*
+!/notebooks/examples/
+!/notebooks/tutorials/
+.understand-anything/
+!/examples/gadi/*.pbs
+
+# Interpolator binaries are built per machine: make -C interpolator
+/interpolator/interpol_modeles
+/interpolator/interpol_modeles_nlte
+/interpolator/interpol_multi
+/interpolator/interpol_multi_nlte

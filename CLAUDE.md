@@ -66,15 +66,15 @@ python3 scripts/resolve_shard_layout.py --zarr-path ... --shard-count N
 ### Data download
 
 ```bash
-./scripts/download_data.sh --all           # atmospheres + NLTE + linelists
+./scripts/download_data.sh --all           # atmospheres + linelists
 ./scripts/download_data.sh --atmospheres MARCS
-./scripts/download_data.sh --nlte-atoms all
+./scripts/download_data.sh --nlte-atoms Fe Mg   # whole grids; prefer scripts/fetch_nlte_departures.py
 ./scripts/download_data.sh --linelists
 ```
 
 ### PBS / Gadi
 
-Production synthesis uses a single config-driven script, `turbospectrum_pipeline_example.pbs`, for **both** LHS/ML and regular/Cartesian grids — the grid type is selected by the config (`grid.sampling: "lhs"|"grid"`), not by the script name. Common overrides via `qsub -v CONFIG_PATH=...,RUN_ROOT=...,WORKERS=32,ROWS_PER_SHARD=128,...`. `FORCE_RESTART=1` wipes the grid zarr and regenerates it, then also discards prior shard outputs and the merged zarr (grid is kept intact under `FINALIZE_ONLY=1`); default behavior resumes missing shards. `FINALIZE_ONLY=1` skips synthesis and just validates/merges. `SKIP_SYNTHESIS=1` (or `runtime.skip_synthesis`) builds the grid only. `AUTO_PRUNE_STALE_SHARDS=1` (opt-in) drops layout-mismatched shards before resuming. (`scripts/synthesize_regular_grid.py` remains as the regular-grid sampler library imported by `generate_grid.py`, not a standalone production entry point.)
+Production synthesis uses a single config-driven script, `examples/gadi/turbospectrum_pipeline_example.pbs`, for **both** LHS/ML and regular/Cartesian grids — the grid type is selected by the config (`grid.sampling: "lhs"|"grid"`), not by the script name. Common overrides via `qsub -v CONFIG_PATH=...,RUN_ROOT=...,WORKERS=32,ROWS_PER_SHARD=128,...`. `FORCE_RESTART=1` wipes the grid zarr and regenerates it, then also discards prior shard outputs and the merged zarr (grid is kept intact under `FINALIZE_ONLY=1`); default behavior resumes missing shards. `FINALIZE_ONLY=1` skips synthesis and just validates/merges. `SKIP_SYNTHESIS=1` (or `runtime.skip_synthesis`) builds the grid only. `AUTO_PRUNE_STALE_SHARDS=1` (opt-in) drops layout-mismatched shards before resuming. (`scripts/synthesize_regular_grid.py` remains as the regular-grid sampler library imported by `generate_grid.py`, not a standalone production entry point.)
 
 ## Repository Layout (Big Picture)
 
@@ -108,9 +108,9 @@ Generated artifacts belong under `runs/`, never under `scripts/`. Legacy root-le
 |-----------------|-------------------------------|----------------------------|-----------|-----------------|
 | Shard synthesis | `run_turbospectrum_shard.py`  | `_SHARD_ROW_CHUNK = 64`    | 64        | min(65536, L)   |
 | Merge           | `merge_spectra_shards.py`     | `--chunk-rows` default 128 | 128       | full L          |
-| Rechunk (ML)    | `rechunk_worker.py`           | `ROW_CHUNK=128, LAMBDA_CHUNK=8192` | 128 | 8192       |
+| Rechunk (ML)    | `scripts/rechunk_zarr.py`     | `ROW_CHUNK=128, LAMBDA_CHUNK=8192` | 128 | 8192       |
 
-PBS wrappers default `MERGE_CHUNK_ROWS=128` to match. Pipeline config `runtime.chunk_rows` can override.
+PBS wrappers default `MERGE_CHUNK_ROWS=128` to match (override via the `MERGE_CHUNK_ROWS` env var). Pipeline config `runtime.chunk_rows` only affects full-mode (`--synthesis-mode full`) output, not the sharded PBS path.
 
 **Shard layout rules** (`scripts/resolve_shard_layout.py` is the shared resolver):
 - `SHARD_COUNT` = split dataset into N shards

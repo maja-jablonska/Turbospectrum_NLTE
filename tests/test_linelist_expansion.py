@@ -50,6 +50,20 @@ class LinelistExpansionTests(unittest.TestCase):
 
         self.assertEqual(resolved, [self.alpha, self.beta])
 
+    def test_resolve_linelist_paths_under_pbs_array_jobfs_name(self) -> None:
+        # PBS array subjobs stage to /jobfs/<id>[<index>].gadi-pbs; "[0]" must not act as a glob class.
+        root = os.path.join(self.project_root, "jobfs", "182402945[0].gadi-pbs", "linelists")
+        os.makedirs(os.path.join(root, "molecules"))
+        plain = os.path.join(root, "plain_list")
+        mol = os.path.join(root, "molecules", "a.bsyn")
+        for path in (plain, mol):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("x")
+
+        resolved = resolve_linelist_paths(root, ["plain_list", "molecules/*.bsyn"])
+
+        self.assertEqual(resolved, [plain, mol])
+
     def test_create_linelist_file_writes_expanded_paths(self) -> None:
         tmp_dir = os.path.join(self.project_root, "tmp")
         os.makedirs(tmp_dir, exist_ok=True)
@@ -68,6 +82,22 @@ class LinelistExpansionTests(unittest.TestCase):
             lines = [line.strip() for line in handle if line.strip()]
 
         self.assertEqual(lines, [self.alpha, self.beta])
+
+    def test_different_line_list_sets_never_share_a_list_file(self) -> None:
+        """Runs sharing tmp_dir must not overwrite each other's list (it used to be a fixed linelists.txt)."""
+        tmp_dir = os.path.join(self.project_root, "tmp")
+        with contextlib.redirect_stdout(io.StringIO()):
+            both = TurbospectrumConfig(project_root=self.project_root, linelist_path=self.linelist_root,
+                                       linelist_files=["molecules/*"], tmp_dir=tmp_dir)
+            one = TurbospectrumConfig(project_root=self.project_root, linelist_path=self.linelist_root,
+                                      linelist_files=["molecules/alpha.bsyn"], tmp_dir=tmp_dir)
+        path_both, path_one = create_linelist_file(both), create_linelist_file(one)
+        self.assertNotEqual(path_both, path_one)
+        self.assertEqual(create_linelist_file(both), path_both)  # same set -> same file
+        with open(path_both, encoding="utf-8") as handle:
+            self.assertEqual(handle.read().split(), [self.alpha, self.beta])
+        with open(path_one, encoding="utf-8") as handle:
+            self.assertEqual(handle.read().split(), [self.alpha])
 
     def test_validate_linelist_files_rejects_missing_paths(self) -> None:
         with self.assertRaises(LinelistValidationError) as exc_info:

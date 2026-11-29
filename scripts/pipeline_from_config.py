@@ -2,9 +2,9 @@
 """One-command pipeline: generate grid (CSV/Zarr) + synthesize spectra (Zarr).
 
 This script is intentionally simple glue around:
-- `scripts/generate_grid.py` (grid generation)
-- `scripts/synthesize_spectra_from_zarr.py` (single-job multiprocessing synthesis)
-- `scripts/run_turbospectrum_shard.py` (sharded synthesis)
+- `scripts/generate_grid.py` (grid generation, LHS / regular / rerun_csv)
+- `scripts/run_turbospectrum_shard.py` (the one synthesis engine)
+- `scripts/merge_spectra_shards.py` (``--synthesis-mode full`` = one shard + merge)
 
 It exists to avoid managing separate config files for grid sampling vs synthesis.
 """
@@ -15,6 +15,7 @@ import argparse
 import copy
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -162,6 +163,21 @@ def _generate_grid(pipeline_cfg: Mapping[str, Any], config_dir: str) -> Dict[str
                 "atmosphere_path": _abs_from(config_dir, atmosphere_path),
             }
 
+    # Interpolated atmospheres: the grid drops rows without a complete bracket
+    # using the same selection settings synthesis will use.
+    ts_cfg = pipeline_cfg.get("turbospectrum") or {}
+    atm_cfg = dict(ts_cfg.get("model_atmosphere") or {})
+    if str(atm_cfg.get("selection", "nearest")).strip().lower() == "interpolate":
+        if "bracket_prefilter" in grid_cfg:
+            raise ValueError(
+                "grid.bracket_prefilter is derived from turbospectrum.model_atmosphere; do not set it by hand"
+            )
+        atmosphere_path = str(((ts_cfg.get("paths") or {}).get("model_atmosphere_path")) or "").strip()
+        grid_cfg["bracket_prefilter"] = {
+            "atmosphere_path": _abs_from(config_dir, atmosphere_path) if atmosphere_path else "",
+            **{key: atm_cfg[key] for key in ("turb_label", "max_widen", "spherical_below_logg") if key in atm_cfg},
+        }
+
     run_root = _abs_from(config_dir, outputs.get("run_root")) or ""
     grid_csv = _abs_output_from(run_root, config_dir, outputs.get("grid_csv"))
     grid_zarr = _abs_output_from(run_root, config_dir, outputs.get("grid_zarr"))
@@ -203,11 +219,12 @@ def _generate_grid(pipeline_cfg: Mapping[str, Any], config_dir: str) -> Dict[str
         if len(written) > 1:
             print(f"Wrote compressed CSV: {written[1]}")
 
+    # Index first: the grid zarr appearing is the "grid ready" signal.
+    gg._write_index_parquet_from_columns(columns, grid_index_parquet)  # type: ignore[attr-defined]
     gg._write_zarr_from_columns(  # type: ignore[attr-defined]
         columns, grid_zarr,
         chunks=grid_io["zarr_chunks"], compressor_cfg=grid_io["zarr_compressor"],
     )
-    gg._write_index_parquet_from_columns(columns, grid_index_parquet)  # type: ignore[attr-defined]
     print(f"Wrote grid Zarr: {grid_zarr}")
     print(f"Wrote grid parameter index: {grid_index_parquet}")
 
@@ -218,7 +235,137 @@ def _generate_grid(pipeline_cfg: Mapping[str, Any], config_dir: str) -> Dict[str
     }
 
 
-def _write_temp_turbospectrum_config(pipeline_cfg: Mapping[str, Any], config_dir: str, scratch: Optional[str]) -> str:
+# bsyn accepts at most 30 MU-POINTS per synthesis (muoutp(30) in source/input.f).
+_MAX_BSYN_MU_POINTS = 30
+
+
+def _shared_mu_points(grid_zarr: Optional[str]) -> Optional[list[float]]:
+    """Distinct mu values of an Intensity grid, if few enough for one bsyn call.
+
+    With these as mu_sampling.points every row of a physical point shares one
+    .intensity.spec (one bsyn call instead of one per mu row); each row still
+    reads its own exact mu column. Grids with more distinct mu (e.g. LHS with
+    continuous mu) keep the per-row MU-POINTS path.
+    """
+    if not grid_zarr or not os.path.isdir(grid_zarr):
+        return None
+    import zarr
+
+    root = zarr.open_group(grid_zarr, mode="r")
+    if "mu" not in root:
+        return None
+    if "output_mode" in root:
+        modes = {str(v).strip().lower() for v in np.asarray(root["output_mode"][:]).tolist()}
+        if modes != {"intensity"}:
+            return None
+    mu = np.asarray(root["mu"][:], dtype=np.float64)
+    mu = mu[np.isfinite(mu)]
+    unique_mu = sorted({round(float(m), 9) for m in mu})
+    if not unique_mu or len(unique_mu) > _MAX_BSYN_MU_POINTS:
+        return None
+    return unique_mu
+
+
+def _resolve_linelists(
+    ts_cfg: Dict[str, Any],
+    pipeline_cfg: Mapping[str, Any],
+    cache_fallback: str,
+    report_dir: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Decide the line lists for this run, print why, and save the decision; edits ts_cfg in place.
+
+    ``paths.linelist_files: "auto"`` is replaced by the concrete files, so the
+    materialized config records exactly what bsyn reads. Explicit lists are kept
+    as written. Either way the pipeline prints a table of every line list in
+    ``linelist_path`` (used or not, and why) with warnings for uncovered
+    wavelengths and missing hydrogen, and writes it to
+    ``report_dir/linelists_used.{txt,json}``. Returns the report (None when the
+    window or folder is unknown and nothing can be checked).
+    """
+    paths = ts_cfg.get("paths")
+    if not isinstance(paths, dict):
+        return None
+    molecules = paths.pop("molecules", False)
+    margin = paths.pop("linelist_margin", None)
+    hydrogen = paths.pop("hydrogen", True)
+    try:
+        import linelists as ll
+    except ImportError:
+        sys.path.insert(0, SCRIPT_DIR)
+        import linelists as ll
+
+    synth = (pipeline_cfg.get("grid") or {}).get("synthesis") or {}
+    params = ts_cfg.get("synthesis_parameters") or {}
+    lo = synth.get("lam_min", params.get("lambda_min"))
+    hi = synth.get("lam_max", params.get("lambda_max"))
+    project_root = str(ts_cfg.get("project_root") or REPO_ROOT)
+    base = str(paths.get("linelist_path") or "input_files/linelists")
+    if not os.path.isabs(base):
+        base = os.path.join(project_root, base)
+    base = os.path.abspath(base)
+    files = paths.get("linelist_files")
+    auto = ll.is_auto(files)
+
+    if not auto:
+        if molecules:
+            raise ValueError('paths.molecules only applies with linelist_files: "auto"; list molecular files explicitly otherwise')
+        if hydrogen is not True and hydrogen is not None:
+            raise ValueError('paths.hydrogen only applies with linelist_files: "auto"; list DATA/Hlinedata explicitly otherwise')
+    if lo is None or hi is None:
+        if auto:
+            raise ValueError('linelist_files: "auto" needs grid.synthesis.lam_min and lam_max')
+        return None
+
+    # auto: the hydrogen list to add, or False when the user turned it off (no warning then).
+    # explicit: None, i.e. never add hydrogen but warn when no listed file has it.
+    h_list: Any = None
+    if auto:
+        h_list = (hydrogen if isinstance(hydrogen, str) else os.path.join(project_root, "DATA", "Hlinedata")) \
+            if hydrogen else False
+    kwargs = {} if margin is None else {"margin": float(margin)}
+    cache = ll.cache_dir_for(base, cache_fallback)
+    if auto:
+        resolved, report = ll.plan_linelists(base, float(lo), float(hi), cache_dir=cache, molecules=molecules,
+                                             hydrogen=h_list, **kwargs)
+        paths["linelist_path"] = base
+        paths["linelist_files"] = resolved
+    else:
+        if not files:
+            return None
+        try:
+            from run_turbospectrum import resolve_linelist_paths
+            explicit = resolve_linelist_paths(base, list(files) if not isinstance(files, str) else [files])
+        except (OSError, ValueError):
+            return None  # missing files are reported by the synthesis preflight
+        _, report = ll.plan_linelists(base, float(lo), float(hi), cache_dir=cache, explicit=explicit, **kwargs)
+
+    text = ll.format_report(report)
+    sys.stdout.flush()
+    for line in text:  # flushed line by line so warnings (stderr) stay next to the table in a combined log
+        print(f"[pipeline] {line}", file=sys.stderr if "WARNING" in line else sys.stdout, flush=True)
+    if report_dir:
+        try:
+            os.makedirs(report_dir, exist_ok=True)
+            for name, payload in (("linelists_used.txt", "\n".join(text) + "\n"),
+                                  ("linelists_used.json", json.dumps(report, indent=1, default=str) + "\n")):
+                target = os.path.join(report_dir, name)
+                tmp = f"{target}.tmp-{os.getpid()}"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                os.replace(tmp, target)
+            print(f"[pipeline]   (saved to {os.path.join(report_dir, 'linelists_used.txt')} and .json)")
+        except OSError as exc:
+            print(f"[pipeline] could not save the line-list report: {exc}", file=sys.stderr)
+    return report
+
+
+def _write_temp_turbospectrum_config(
+    pipeline_cfg: Mapping[str, Any],
+    config_dir: str,
+    scratch: Optional[str],
+    grid_zarr: Optional[str] = None,
+    run_root: Optional[str] = None,
+) -> str:
     """Write a Turbospectrum config JSON file derived from pipeline_cfg."""
     ts_cfg = dict(pipeline_cfg.get("turbospectrum") or {})
     ts_cfg = _strip_private_keys(ts_cfg)
@@ -228,10 +375,12 @@ def _write_temp_turbospectrum_config(pipeline_cfg: Mapping[str, Any], config_dir
     if base_cfg_path_raw:
         base_cfg_path = _abs_from(config_dir, str(base_cfg_path_raw))
         ts_cfg = _strip_private_keys(_load_json(base_cfg_path))
-        if overrides:
-            if not isinstance(overrides, Mapping):
-                raise ValueError("turbospectrum.overrides must be a JSON object")
-            ts_cfg = _deep_merge(ts_cfg, _normalize_synthesis_overrides(overrides, config_dir))
+    # Overrides apply on top of either a base config file or the inline block
+    # (they used to be dropped silently for inline configs).
+    if overrides:
+        if not isinstance(overrides, Mapping):
+            raise ValueError("turbospectrum.overrides must be a JSON object")
+        ts_cfg = _deep_merge(ts_cfg, _normalize_synthesis_overrides(overrides, config_dir))
 
     # Ensure project_root is set to something usable on the current machine.
     project_root = ts_cfg.get("project_root")
@@ -268,6 +417,27 @@ def _write_temp_turbospectrum_config(pipeline_cfg: Mapping[str, Any], config_dir
                 file=sys.stderr,
             )
         synth_params["output_mode"] = str(grid_output_mode)
+
+    synth_params = ts_cfg.get("synthesis_parameters")
+    mu_sampling = synth_params.get("mu_sampling") if isinstance(synth_params, dict) else None
+    has_points = isinstance(mu_sampling, dict) and bool(mu_sampling.get("points"))
+    if not has_points and not ts_cfg.get("mu_points_file"):
+        points = _shared_mu_points(grid_zarr)
+        if points:
+            synth_params = ts_cfg.setdefault("synthesis_parameters", {})
+            ms = synth_params.setdefault("mu_sampling", {})
+            ms["points"] = points
+            ms["min"], ms["max"] = points[0], points[-1]
+            ms.setdefault("count", 1)
+            if str(ms.get("mode", "")).strip().lower() in {"", "none"}:
+                ms["mode"] = "nearest"  # each row reads its own mu column
+            print(f"[pipeline] Shared mu axis ({len(points)} points): one bsyn call per physical point.")
+
+    _resolve_linelists(
+        ts_cfg, pipeline_cfg,
+        cache_fallback=os.path.join(run_root or os.path.join(config_dir, ".pipeline_tmp"), "tmp", "linelists"),
+        report_dir=run_root or None,
+    )
 
     # Place the temp config next to scratch if provided (good for HPC), else in config dir.
     base = scratch or os.path.join(config_dir, ".pipeline_tmp")
@@ -325,6 +495,20 @@ def _replace_flag_value(cmd: list[str], flag: str, value: str) -> list[str]:
     else:
         updated[idx] = value
     return updated
+
+
+def _synthesis_passthrough_args(runtime: dict, allow_incomplete_provenance: bool, *, sharded: bool) -> list[str]:
+    """runtime.* failure/batching knobs -> synthesis CLI flags."""
+    keys = [("max_failures", "--max-failures"), ("fail_fast_after", "--fail-fast-after")]
+    if sharded:  # only the shard runner batches adaptively
+        keys.append(("batch_size", "--batch-size"))
+    out: list[str] = []
+    for key, flag in keys:
+        if runtime.get(key) is not None:
+            out += [flag, str(int(runtime[key]))]
+    if allow_incomplete_provenance:
+        out.append("--allow-incomplete-provenance")
+    return out
 
 
 def _is_sigkill_returncode(returncode: int) -> bool:
@@ -394,11 +578,18 @@ def main() -> None:
         metavar="TMP_PATH",
         help="Temp path for atomic write: write to TMP_PATH, then rename to final. Use for stability (avoids partial shards).",
     )
+    parser.add_argument(
+        "--allow-incomplete-provenance",
+        action="store_true",
+        help="Forwarded to synthesis (also enabled by runtime.allow_incomplete_provenance).",
+    )
     args = parser.parse_args()
 
     cfg_path = os.path.abspath(args.config)
     cfg_dir = os.path.dirname(cfg_path)
-    pipeline_cfg = _load_json(cfg_path)
+    # Keys starting with "_" are documentation at every level (see README); strip them once here so
+    # e.g. grid.abundances._note never becomes a grid column.
+    pipeline_cfg = _strip_private_keys(_load_json(cfg_path))
 
     runtime = dict(pipeline_cfg.get("runtime") or {})
     outputs = _resolve_outputs(pipeline_cfg)
@@ -406,6 +597,7 @@ def main() -> None:
     scratch = args.scratch or runtime.get("scratch")
     workers = args.workers or runtime.get("workers")
     chunk_rows = int(runtime.get("chunk_rows", 128))
+    allow_incomplete = bool(args.allow_incomplete_provenance or runtime.get("allow_incomplete_provenance"))
 
     run_root = _abs_from(cfg_dir, outputs.get("run_root")) or ""
     grid_zarr = _abs_output_from(run_root, cfg_dir, outputs.get("grid_zarr"))
@@ -424,24 +616,19 @@ def main() -> None:
     if not args.skip_nlte_preflight:
         _nlte_preflight_or_exit(pipeline_cfg, config_dir=cfg_dir)
 
-    ts_cfg_path = _write_temp_turbospectrum_config(pipeline_cfg, config_dir=cfg_dir, scratch=scratch)
+    ts_cfg_path = _write_temp_turbospectrum_config(pipeline_cfg, config_dir=cfg_dir, scratch=scratch, grid_zarr=grid_zarr,
+                                                 run_root=run_root)
 
-    if args.synthesis_mode == "full":
-        out_zarr = _abs_output_from(run_root, cfg_dir, outputs.get("spectra_zarr"))
-        if not out_zarr:
-            raise ValueError("outputs.spectra_zarr is required for synthesis-mode=full")
-        _ensure_parent(out_zarr)
+    def _shard_cmd(shard_index: int, shard_count: int, out_zarr: str) -> list[str]:
+        # run_turbospectrum_shard.py uses strided sharding (index::count).
         cmd = [
             sys.executable,
-            os.path.join(SCRIPT_DIR, "synthesize_spectra_from_zarr.py"),
-            "--grid-zarr",
-            grid_zarr,
-            "--config",
-            ts_cfg_path,
-            "--output-zarr",
-            out_zarr,
-            "--chunk-rows",
-            str(chunk_rows),
+            os.path.join(SCRIPT_DIR, "run_turbospectrum_shard.py"),
+            "--grid-zarr", grid_zarr,
+            "--config", ts_cfg_path,
+            "--output-zarr", out_zarr,
+            "--shard-index", str(shard_index),
+            "--shard-count", str(shard_count),
         ]
         if workers:
             cmd += ["--workers", str(workers)]
@@ -451,7 +638,42 @@ def main() -> None:
             cmd.append("--no-scratch")
         if args.output_tmp:
             cmd += ["--output-tmp", os.path.abspath(args.output_tmp)]
-        _run(cmd)
+        return cmd + _synthesis_passthrough_args(runtime, allow_incomplete, sharded=True)
+
+    if args.synthesis_mode == "full":
+        # One engine for every mode: "full" is the whole grid as a single
+        # shard, merged exactly as a PBS run would be, so both produce the
+        # same schema and provenance.
+        out_zarr = _abs_output_from(run_root, cfg_dir, outputs.get("spectra_zarr"))
+        if not out_zarr:
+            raise ValueError("outputs.spectra_zarr is required for synthesis-mode=full")
+        _ensure_parent(out_zarr)
+        shard_zarr = f"{out_zarr}.shard_0_of_1.zarr"
+        try:
+            _run(_shard_cmd(0, 1, shard_zarr))
+        except subprocess.CalledProcessError as exc:
+            # The shard runner saves the shard, then exits non-zero when rows
+            # failed. Failed rows are dropped by the merge, so carry on if the
+            # shard exists; anything else (no shard written) is fatal.
+            if not os.path.isdir(shard_zarr):
+                raise
+            print(
+                f"[pipeline] WARNING: synthesis exited {exc.returncode} with failed rows; "
+                "merging and dropping them (see dropped_* attrs).",
+                file=sys.stderr,
+            )
+        merge_cmd = [
+            sys.executable,
+            os.path.join(SCRIPT_DIR, "merge_spectra_shards.py"),
+            "--shard", shard_zarr,
+            "--grid-zarr", grid_zarr,
+            "--output-zarr", out_zarr,
+            "--chunk-rows", str(chunk_rows),
+        ]
+        if allow_incomplete:
+            merge_cmd.append("--allow-incomplete-provenance")
+        subprocess.run(merge_cmd, check=True)
+        shutil.rmtree(shard_zarr, ignore_errors=True)
         print(f"Wrote synthesized spectra Zarr: {out_zarr}")
         return
 
@@ -467,32 +689,7 @@ def main() -> None:
         raise ValueError("outputs.spectra_shard_template is required for synthesis-mode=sharded")
     out_zarr = _abs_output_from(run_root, cfg_dir, str(template).format(shard_index=shard_index))
     _ensure_parent(out_zarr)
-
-    # Use the existing shard runner (available on HPC deployments).
-    # Note: run_turbospectrum_shard.py uses strided sharding (index::count).
-    cmd = [
-        sys.executable,
-        os.path.join(SCRIPT_DIR, "run_turbospectrum_shard.py"),
-        "--grid-zarr",
-        grid_zarr,
-        "--config",
-        ts_cfg_path,
-        "--output-zarr",
-        out_zarr,
-        "--shard-index",
-        str(shard_index),
-        "--shard-count",
-        str(shard_count),
-    ]
-    if workers:
-        cmd += ["--workers", str(workers)]
-    if scratch:
-        cmd += ["--scratch", str(scratch)]
-    if args.no_scratch:
-        cmd.append("--no-scratch")
-    if args.output_tmp:
-        cmd += ["--output-tmp", os.path.abspath(args.output_tmp)]
-    _run(cmd)
+    _run(_shard_cmd(shard_index, shard_count, out_zarr))
     print(f"Wrote shard spectra Zarr: {out_zarr}")
 
 

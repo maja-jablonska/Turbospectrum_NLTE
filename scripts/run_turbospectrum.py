@@ -7,6 +7,8 @@ import glob
 import logging
 import re
 import hashlib
+import shutil
+import tempfile
 import dataclasses
 import functools
 import math
@@ -23,6 +25,7 @@ try:
         ensure_nlte_info_paths_slash_terminated,
         materialize_nlte_info_with_departure_override,
         read_departure_file_abundance,
+        align_departure_tau,
         resolve_absolute_abundance,
         select_departure_file,
         selector_from_row,
@@ -33,6 +36,7 @@ except ImportError:
         ensure_nlte_info_paths_slash_terminated,
         materialize_nlte_info_with_departure_override,
         read_departure_file_abundance,
+        align_departure_tau,
         resolve_absolute_abundance,
         select_departure_file,
         selector_from_row,
@@ -166,7 +170,7 @@ def _normalize_config_dict(cfg_data: dict, default_project_root: str) -> dict:
         if not isinstance(mu_sampling, dict):
             mu_sampling = {}
         # Do NOT force an Intensity default of mode="random" here. The per-row
-        # consumers (synthesize_spectra_from_zarr.py / run_turbospectrum_shard.py)
+        # consumer (run_turbospectrum_shard.py)
         # pick "nearest" when the row carries a target mu and "random" only when
         # it does not. Forcing "random" at load time would defeat that and make
         # each row select an arbitrary mu instead of its requested one.
@@ -242,6 +246,8 @@ def _normalize_config_dict(cfg_data: dict, default_project_root: str) -> dict:
         nlte_cfg = top_nlte_cfg
     flat["nlte"] = nlte_cfg.get("enabled", False)
     flat["nlte_info_file"] = nlte_cfg.get("nlte_info_file", "")
+    if "tau_tolerance_dex" in nlte_cfg:
+        flat["nlte_tau_tolerance_dex"] = nlte_cfg["tau_tolerance_dex"]
 
     provenance_cfg = cfg_data.get("provenance", {}) or {}
     model_atmosphere_cfg = cfg_data.get("model_atmosphere", {}) or {}
@@ -339,6 +345,11 @@ def _normalize_config_dict(cfg_data: dict, default_project_root: str) -> dict:
     flat["grid_points"] = normalized_points
     flat["grid_points_file"] = cfg_data.get("grid_points_file", "")
 
+    # Atmosphere selection (see TurbospectrumConfig.atmosphere_selection).
+    for key in ("selection", "turb_label", "max_widen", "spherical_below_logg", "max_snap"):
+        if key in model_atmosphere_cfg:
+            flat[f"atmosphere_{key}"] = model_atmosphere_cfg[key]
+
     return flat
 
 
@@ -350,13 +361,41 @@ class TurbospectrumConfig:
     # NLTE options
     nlte: bool = False
     nlte_info_file: str = ""
+    # Largest |delta log tau5| between a departure file and its MARCS model that
+    # is accepted by relabelling the file's depth column with the model's
+    # (config: turbospectrum.nlte.tau_tolerance_dex). Some published departure
+    # grids were computed on a slightly different model version (offsets of a
+    # few 1e-4 dex), which bsyn rejects outright. 0 restores bsyn's own check.
+    nlte_tau_tolerance_dex: float = 1e-3
     force: bool = False
     
     # Input Directories (Absolute paths recommended)
     model_atmosphere_path: str = ""
     linelist_path: str = ""
     linelist_files: List[str] = None
-    
+
+    # Atmosphere selection (config: turbospectrum.model_atmosphere.selection etc.).
+    #   "nearest"     - exact MARCS file if present, else nearest-neighbour snap.
+    #   "interpolate" - interpol_modeles over the 8 MARCS models bracketing
+    #       (teff, logg, feh), all at the single t-label atmosphere_turb_label
+    #       (the atmosphere microturbulence is fixed; vmicro only enters bsyn).
+    #       Spherical 1 Msun models below atmosphere_spherical_below_logg,
+    #       plane-parallel at and above it. Brackets with a missing corner
+    #       (unconverged MARCS models) may widen by at most atmosphere_max_widen
+    #       node steps in total; rows with no complete bracket fail.
+    atmosphere_selection: str = "nearest"
+    atmosphere_turb_label: str = "02"
+    atmosphere_max_widen: int = 1
+    atmosphere_spherical_below_logg: float = 3.0
+    # Optional limit on how far the atmosphere actually used may sit from the
+    # requested point, per axis: {"teff": K, "logg": dex, "feh": dex}. A row
+    # whose resolved atmosphere is further away on any listed axis fails (and is
+    # dropped and reported by the merge) instead of being synthesised on the
+    # wrong model. Axes left out are unlimited; {} / None disables the check.
+    # {"teff": 0, "logg": 0, "feh": 0} demands an exact MARCS node. Applies to
+    # the nearest-neighbour snap; interpolated atmospheres sit at the request.
+    atmosphere_max_snap: Optional[Dict[str, float]] = None
+
     # Output Directories
     output_dir: str = ""
     log_dir: str = ""
@@ -436,6 +475,23 @@ class TurbospectrumConfig:
             raise ValueError(f"resolution must be > 0, got {self.resolution!r}")
         if not isinstance(self.mu_sampling, dict):
             self.mu_sampling = {}
+        self.atmosphere_selection = str(self.atmosphere_selection or "nearest").strip().lower()
+        if self.atmosphere_selection not in ("nearest", "interpolate"):
+            raise ValueError(
+                f"atmosphere_selection must be 'nearest' or 'interpolate', got {self.atmosphere_selection!r}"
+            )
+        self.atmosphere_turb_label = f"{int(float(self.atmosphere_turb_label)):02d}"
+        self.atmosphere_max_widen = int(self.atmosphere_max_widen)
+        if self.atmosphere_max_widen < 0:
+            raise ValueError(f"atmosphere_max_widen must be >= 0, got {self.atmosphere_max_widen!r}")
+        self.atmosphere_spherical_below_logg = float(self.atmosphere_spherical_below_logg)
+        self.atmosphere_max_snap = normalize_max_snap(self.atmosphere_max_snap)
+        self.nlte_tau_tolerance_dex = float(self.nlte_tau_tolerance_dex)
+        if not self.nlte_tau_tolerance_dex >= 0:
+            raise ValueError(f"nlte.tau_tolerance_dex must be >= 0, got {self.nlte_tau_tolerance_dex!r}")
+        if self.atmosphere_selection == "interpolate" and self.nlte:
+            # NLTE departure lookup keys on the MARCS model stem of the atmosphere file.
+            raise ValueError("atmosphere_selection='interpolate' is not supported with NLTE yet")
         # Intentionally no Intensity default of mode="random": the per-row
         # consumer chooses "nearest" when the row has a target mu, else "random".
         if self.worker_memory_gb not in (None, ""):
@@ -883,18 +939,29 @@ def resolve_linelist_paths(linelist_path: str, linelist_files: Optional[List[str
                     result.append(os.path.abspath(os.path.join(root_dir, fname)))
         return sorted(result)
 
+    if isinstance(linelist_files, str):
+        linelist_files = [linelist_files]
     for item in (linelist_files or []):
         raw = str(item).strip()
         if not raw:
             continue
+        if raw.lower() == "auto":
+            raise FileNotFoundError(
+                'linelist_files "auto" is expanded by scripts/pipeline_from_config.py (or spectrum_api); '
+                "this entry point needs explicit files (see python3 scripts/linelists.py --range LO HI)"
+            )
 
         candidate = raw if os.path.isabs(raw) else os.path.abspath(os.path.join(base_dir, raw))
+        # Only the entry itself is a pattern: the base directory is escaped, because PBS array
+        # subjobs get directories such as /jobfs/123[0].gadi-pbs whose "[0]" glob would read as a
+        # character class (no entry, even a plain filename, would then match).
+        pattern = raw if os.path.isabs(raw) else os.path.join(glob.escape(os.path.abspath(base_dir)), raw)
 
-        if glob.has_magic(candidate):
-            recursive = "**" in candidate
+        if glob.has_magic(raw):
+            recursive = "**" in raw
             matches = sorted(
                 os.path.abspath(path)
-                for path in glob.glob(candidate, recursive=recursive)
+                for path in glob.glob(pattern, recursive=recursive)
             )
             paths = [path for path in matches if os.path.isfile(path)]
             if not paths:
@@ -982,11 +1049,23 @@ def validate_linelist_files(linelist_path: str, linelist_files: Optional[List[st
 
 def create_linelist_file(config: TurbospectrumConfig) -> str:
     """Creates a file containing the list of linelists to use."""
-    list_file_path = os.path.join(config.tmp_dir, "linelists.txt")
-    with open(list_file_path, "w") as f:
-        for path in validate_linelist_files(config.linelist_path, config.linelist_files):
-            f.write(f"{path}\n") # Turbospectrum does not want quotes in the list file apparently
-            
+    # TS_LINELIST_ROOT: a node-local copy of the linelist directory (e.g. staged to $PBS_JOBFS by the
+    # job script) that bsyn reads instead of config.linelist_path. Only the list handed to bsyn
+    # changes; the config, its hash and the provenance checksums still refer to config.linelist_path.
+    linelist_root = os.environ.get("TS_LINELIST_ROOT", "").strip() or config.linelist_path
+    # Turbospectrum does not want quotes in the list file.
+    content = "".join(f"{path}\n" for path in validate_linelist_files(linelist_root, config.linelist_files))
+    # Name the file by its content and write it atomically: tmp_dir is often shared (the default
+    # runs/local-dev/tmp, or one directory for all shards of a run), and a fixed "linelists.txt"
+    # let one run overwrite another's list, or a bsyn call read a half-written file.
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+    list_file_path = os.path.join(config.tmp_dir, f"linelists_{digest}.txt")
+    if not os.path.isfile(list_file_path):
+        os.makedirs(config.tmp_dir, exist_ok=True)
+        tmp = f"{list_file_path}.tmp-{os.getpid()}"
+        with open(tmp, "w") as f:
+            f.write(content)
+        os.replace(tmp, list_file_path)
     return list_file_path
 
 def standard_composition_alpha(feh) -> float:
@@ -1031,7 +1110,10 @@ _MARCS_COMP_KEYS = ("marcs_fe_h", "marcs_a_fe", "marcs_c_fe", "marcs_n_fe", "mar
 # result["params"]. (marcs_turb is the microturbulence in km/s, from the t-label.)
 # The atmosphere's [Fe/H] is reported by the composition column marcs_fe_h, so it
 # is deliberately not duplicated here.
-_MARCS_ATM_KEYS = ("marcs_teff", "marcs_logg", "marcs_turb")
+# marcs_interp is set only under atmosphere_selection="interpolate": 0 = a MARCS
+# node file used as is, 1 = interpolated from the nearest bracket, 1 + k = from a
+# bracket widened by k node steps. NaN otherwise (the merge drops all-NaN columns).
+_MARCS_ATM_KEYS = ("marcs_teff", "marcs_logg", "marcs_turb", "marcs_interp")
 
 _MARCS_MODEL_RE = re.compile(
     r"_z([+\-]\d+\.\d+)_a([+\-]\d+\.\d+)_c([+\-]\d+\.\d+)_n([+\-]\d+\.\d+)_o([+\-]\d+\.\d+)"
@@ -1065,6 +1147,51 @@ def parse_marcs_composition(model_path: str) -> Dict[str, float]:
     }
 
 
+_MAX_SNAP_AXES = {"teff": "marcs_teff", "logg": "marcs_logg", "feh": "marcs_fe_h"}
+
+
+def normalize_max_snap(value: Any) -> Dict[str, float]:
+    """Validate ``model_atmosphere.max_snap`` into {axis: non-negative float}."""
+    if value in (None, "", {}):
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"model_atmosphere.max_snap must be a mapping like {{'feh': 0.1}}, got {value!r}")
+    out: Dict[str, float] = {}
+    for axis, limit in value.items():
+        key = str(axis).strip().lower()
+        if key.startswith("_"):
+            continue
+        if key not in _MAX_SNAP_AXES:
+            raise ValueError(
+                f"model_atmosphere.max_snap: unknown axis {axis!r} (use {sorted(_MAX_SNAP_AXES)})"
+            )
+        limit = float(limit)
+        if not limit >= 0:
+            raise ValueError(f"model_atmosphere.max_snap[{axis!r}] must be >= 0, got {limit!r}")
+        out[key] = limit
+    return out
+
+
+def atmosphere_snap_violations(
+    requested: Mapping[str, float], used: Mapping[str, float], max_snap: Mapping[str, float]
+) -> List[str]:
+    """Axes where the atmosphere used is further from the request than ``max_snap`` allows."""
+    problems: List[str] = []
+    for axis, limit in max_snap.items():
+        got = used.get(_MAX_SNAP_AXES[axis])
+        want = requested.get(axis)
+        if got is None or want is None:
+            continue
+        got, want = float(got), float(want)
+        if not math.isfinite(got):
+            problems.append(f"{axis}: atmosphere value unknown")
+            continue
+        # Small epsilon: MARCS node values are exact in float32, requests may not be.
+        if abs(got - want) > limit + 1e-6 * max(1.0, abs(want)):
+            problems.append(f"{axis} {want:g} -> {got:g} (|d|={abs(got - want):g} > {limit:g})")
+    return problems
+
+
 def parse_marcs_atmosphere_params(model_path: str) -> Dict[str, float]:
     """Extract the MARCS atmosphere's teff/logg/turb from its filename.
 
@@ -1086,6 +1213,7 @@ def parse_marcs_atmosphere_params(model_path: str) -> Dict[str, float]:
         "marcs_teff": teff,
         "marcs_logg": logg,
         "marcs_turb": turb,
+        "marcs_interp": float("nan"),
     }
 
 
@@ -1259,7 +1387,47 @@ def _collect_synthesis_abundances(params: Mapping[str, Any]) -> Dict[str, str]:
     return abundances
 
 
-def _build_abundance_controls(abundances: Mapping[str, Any]) -> Tuple[str, str, str, str]:
+# Solar abundances (log eps, H = 12) of the elements the grid samples as [X/Fe]
+# offsets, from the 'magg' table in source/makeabund.f (Magg et al. 2022). Used
+# to turn those offsets into the ABSOLUTE values that bsyn's INDIVIDUAL
+# ABUNDANCES block expects.
+_MAGG_SOLAR_LOG_EPS = {"c": 8.56, "n": 7.98, "o": 8.77}
+# Elements that bsyn's ALPHA/Fe keyword enhances (ielalpha in makeabund.f):
+# O Ne Mg Si S Ar Ca Ti. An [O/Fe] offset is applied on top of that
+# enhancement so that o = 0 reproduces bsyn's own default oxygen.
+_ALPHA_ELEMENTS = {"o"}
+
+
+def _relative_to_absolute_abundance(key: str, offset: Any, feh: float, alpha: float) -> str:
+    """[X/Fe] offset -> absolute log eps for the INDIVIDUAL ABUNDANCES block.
+
+    A(X) = A(X)_sun(magg) + [Fe/H] + [X/Fe] (+ [alpha/Fe] for alpha elements).
+    """
+    value = _MAGG_SOLAR_LOG_EPS[key] + float(feh) + float(offset)
+    if key in _ALPHA_ELEMENTS:
+        value += float(alpha)
+    return f"{value:+0.3f}"
+
+
+def _build_abundance_controls(
+    abundances: Mapping[str, Any],
+    *,
+    feh: Optional[float] = None,
+) -> Tuple[str, str, str, str]:
+    """Translate the grid's abundance columns into the bsyn abundance inputs.
+
+    ``a``, ``r`` and ``s`` are [alpha/Fe], [r/Fe] and [s/Fe] and go through the
+    ALPHA/Fe, R-PROCESS and S-PROCESS keywords, which take offsets. ``c``, ``n``
+    and ``o`` are [X/Fe] offsets in the grid but the INDIVIDUAL ABUNDANCES block
+    they are written to takes *absolute* log eps values (makeabund.f replaces
+    abund(iel) by the given number), so they are converted with
+    :func:`_relative_to_absolute_abundance`; this needs ``feh``. Any other
+    element key (e.g. ``fe`` for the Kochukhov grid) is passed through verbatim
+    as an absolute abundance, as before.
+
+    Grids synthesised before 2026-10-12 wrote the raw c/n/o offsets into the
+    block, i.e. A(C) = A(N) = A(O) ~ 0 (no C, N, O in the line synthesis).
+    """
     normalized = {
         _normalize_abundance_key(name): _format_control_abundance_value(value)
         for name, value in abundances.items()
@@ -1272,7 +1440,12 @@ def _build_abundance_controls(abundances: Mapping[str, Any]) -> Tuple[str, str, 
     individual: Dict[str, str] = {}
     for key in ("c", "n", "o"):
         if key in normalized:
-            individual[key] = normalized[key]
+            if feh is None:
+                raise ValueError(
+                    f"abundance '{key}' is an [X/Fe] offset and needs feh to be converted to the "
+                    "absolute value that bsyn's INDIVIDUAL ABUNDANCES block expects"
+                )
+            individual[key] = _relative_to_absolute_abundance(key, normalized[key], feh, alpha)
     for key, value in normalized.items():
         if key in {"a", "r", "s", "c", "n", "o"}:
             continue
@@ -1500,10 +1673,23 @@ def _resolve_nlte_ascii_runtime_info(
     tmp_root = os.path.abspath(
         str(config.tmp_dir if config.tmp_dir else os.path.join(config.project_root, "tmp"))
     )
+    departure_for_bsyn, tau_offset_dex = align_departure_tau(
+        selected_candidate.path,
+        str(model_input_path),
+        tolerance_dex=config.nlte_tau_tolerance_dex,
+        output_root=tmp_root,
+    )
+    if departure_for_bsyn != selected_candidate.path:
+        logging.getLogger("turbospectrum").warning(
+            "NLTE departures %s: depth scale differs from %s by up to %.1e dex; relabelled with the "
+            "model's log tau5 (turbospectrum.nlte.tau_tolerance_dex=%g)",
+            os.path.basename(selected_candidate.path), os.path.basename(str(model_input_path)),
+            tau_offset_dex, config.nlte_tau_tolerance_dex,
+        )
     runtime_nlte_info_file = materialize_nlte_info_with_departure_override(
         base_info_path=base_nlte_info_file,
         selector=selector,
-        departure_file_path=selected_candidate.path,
+        departure_file_path=departure_for_bsyn,
         output_root=tmp_root,
     )
     departure_file_abundance = read_departure_file_abundance(selected_candidate.path)
@@ -1517,6 +1703,8 @@ def _resolve_nlte_ascii_runtime_info(
         "abundance_column": abundance_column,
         "species": selector.species,
         "model_stem": model_stem,
+        "tau_offset_dex": float(tau_offset_dex),
+        "tau_relabelled": departure_for_bsyn != selected_candidate.path,
     }
 
 # Distance scales of the nearest-atmosphere snap, roughly matching common MARCS
@@ -1728,8 +1916,183 @@ class ModelInterpolator:
                 return False, f"Interpolation failed:\n{process.stdout}"
         except Exception as e:
             return False, f"Interpolation execution error: {e}"
-            
+
         return True, "Success"
+
+    def _node_index(self, geom: str, turb_label: str) -> Dict[Tuple[int, float, float], str]:
+        """(teff, logg, feh) -> path for one geometry/t-label subset.
+
+        Spherical models are restricted to 1 Msun so the interpolated structure
+        never mixes masses (interpol_modeles also rejects mixed geometries).
+        """
+        cache = self.__dict__.setdefault("_node_index_cache", {})
+        if (geom, turb_label) not in cache:
+            mass = 1.0 if geom == "s" else 0.0
+            index = {
+                (int(m["teff"]), round(float(m["logg"]), 2), round(float(m["feh"]), 2)): m["path"]
+                for m in self.available_models
+                if m["geom"] == geom and m["turb"] == turb_label and abs(m["mass"] - mass) < 1e-6
+            }
+            axes = tuple(sorted({k[i] for k in index}) for i in range(3))
+            cache[(geom, turb_label)] = (index, axes)
+        return cache[(geom, turb_label)][0]
+
+    def _node_axes(self, geom: str, turb_label: str):
+        """Sorted Teff, logg and [Fe/H] node values of :meth:`_node_index`."""
+        self._node_index(geom, turb_label)
+        return self._node_index_cache[(geom, turb_label)][1]
+
+    def find_interpolation_bracket(
+        self,
+        teff: float,
+        logg: float,
+        feh: float,
+        turb_label: str,
+        *,
+        spherical_below_logg: float = 3.0,
+        max_widen: int = 1,
+    ) -> Dict[str, Any]:
+        """Choose the 8 MARCS models interpol_modeles interpolates between.
+
+        The geometry follows logg (spherical 1 Msun below ``spherical_below_logg``,
+        plane-parallel otherwise) and the t-label is fixed. On each axis the
+        candidate pairs are nodes (lo, hi) with lo <= x <= hi; the adjacent pair
+        is preferred, and a pair spanning k extra nodes costs k widening steps.
+        The complete bracket (all 8 files present) with the fewest total
+        widening steps, then the smallest node span, wins. Raises ValueError when
+        the point lies outside the subset's node range (no extrapolation) or no
+        bracket within ``max_widen`` steps is complete.
+
+        Returns a dict with ``geom``, ``teff``/``logg``/``feh`` node pairs,
+        ``paths`` (8 files, Teff-major then logg then [Fe/H], the order
+        interpol_modeles expects), ``widen`` and, when the point sits exactly on a
+        node, ``node_path`` (that file, used as is).
+        """
+        geom = "s" if logg < spherical_below_logg else "p"
+        index = self._node_index(geom, turb_label)
+        if not index:
+            raise ValueError(f"no {geom}-geometry t{turb_label} models in {self.config.model_atmosphere_path}")
+        eps = 1e-6
+        on_node = all(abs(v - round(v, 2)) < eps for v in (teff, logg, feh))
+        node_path = index.get((int(round(teff)), round(logg, 2), round(feh, 2))) if on_node else None
+        if node_path is not None:
+            return {"geom": geom, "paths": [], "widen": 0, "node_path": node_path,
+                    "teff": (teff, teff), "logg": (logg, logg), "feh": (feh, feh)}
+
+        def axis_pairs(nodes, x, scale):
+            if x < nodes[0] - eps or x > nodes[-1] + eps:
+                return []
+            pairs = []
+            for i in range(len(nodes)):
+                for j in range(i + 1, min(len(nodes), i + 2 + max_widen)):
+                    if nodes[i] <= x + eps and x - eps <= nodes[j]:
+                        # The tightest pair containing x spans one gap (on a
+                        # node, either neighbouring gap); each extra gap is a
+                        # widening step.
+                        pairs.append((nodes[i], nodes[j], j - i - 1, (nodes[j] - nodes[i]) / scale))
+            return pairs
+
+        t_nodes, g_nodes, z_nodes = self._node_axes(geom, turb_label)
+        t_pairs = axis_pairs(t_nodes, teff, SNAP_SCALES["teff"])
+        g_pairs = axis_pairs(g_nodes, logg, SNAP_SCALES["logg"])
+        z_pairs = axis_pairs(z_nodes, feh, SNAP_SCALES["feh"])
+        if not (t_pairs and g_pairs and z_pairs):
+            raise ValueError(
+                f"({teff}, {logg}, {feh}) is outside the {geom} t{turb_label} node range; no extrapolation"
+            )
+
+        best = None
+        for tp in t_pairs:
+            for gp in g_pairs:
+                for zp in z_pairs:
+                    widen = tp[2] + gp[2] + zp[2]
+                    if widen > max_widen:
+                        continue
+                    cost = (widen, tp[3] + gp[3] + zp[3])
+                    if best is not None and cost >= best[0]:
+                        continue
+                    paths = [index.get((t, g, z)) for t in tp[:2] for g in gp[:2] for z in zp[:2]]
+                    if all(paths):
+                        best = (cost, tp, gp, zp, paths)
+        if best is None:
+            raise ValueError(
+                f"no complete {geom} t{turb_label} bracket for ({teff}, {logg}, {feh}) "
+                f"within {max_widen} widening step(s)"
+            )
+        (widen, _), tp, gp, zp, paths = best
+        return {"geom": geom, "paths": paths, "widen": int(widen), "node_path": None,
+                "teff": tp[:2], "logg": gp[:2], "feh": zp[:2]}
+
+    def interpolated_atmosphere(self, bracket: Mapping[str, Any], teff, logg, feh, out_dir: str) -> str:
+        """Run interpol_modeles for ``bracket`` and return the model path.
+
+        The output name is a pure function of the target and the bracket, so a
+        valid file already on disk is reused (idempotent shards); it is written
+        under a temporary name and renamed into place (atomic).
+
+        interpol_modeles returns NaN for T, Pe and Pg at every depth when the
+        target sits exactly on a bracket bound (seen for log g = 2.5 with a
+        2.5-3.0 bracket); bsyn then fails with an empty spectrum. A model with
+        NaN is therefore re-interpolated with the target moved inside the bracket
+        by 1e-4 of its width (0.025 K, 5e-5 dex); models without NaN are never
+        nudged, so rows that interpolate cleanly are unchanged.
+        """
+        out_dir = os.path.abspath(out_dir)
+        os.makedirs(out_dir, exist_ok=True)
+        tag = hashlib.sha1("\n".join(bracket["paths"]).encode()).hexdigest()[:8]
+        out_path = os.path.join(
+            out_dir, f"{bracket['geom']}{float(teff):.1f}_g{float(logg):+.3f}_z{float(feh):+.3f}_{tag}.interp.mod"
+        )
+        if os.path.exists(out_path) and os.path.getsize(out_path) > 0 and not interpolated_model_has_nan(out_path):
+            return out_path
+        target = {"teff": float(teff), "logg": float(logg), "feh": float(feh)}
+        for nudge in (0.0, 1e-4):
+            point = dict(target)
+            for axis in point:
+                lo, hi = (float(v) for v in bracket[axis])
+                if hi > lo and nudge:
+                    eps = nudge * (hi - lo)
+                    point[axis] = min(max(point[axis], lo + eps), hi - eps)
+            self._run_interpol(bracket, point, out_path, out_dir)
+            if not interpolated_model_has_nan(out_path):
+                return out_path
+        os.remove(out_path)
+        raise RuntimeError(f"interpol_modeles returned NaN for {target} even after nudging inside {bracket['paths'][0]} ...")
+
+    def _run_interpol(self, bracket: Mapping[str, Any], point: Mapping[str, float], out_path: str, out_dir: str) -> None:
+        tmp_path = f"{out_path}.{os.getpid()}.tmp"
+        alt_path = f"{tmp_path}.alt"
+        if len(tmp_path) > 250 or any(len(p) > 250 for p in bracket["paths"]):
+            raise ValueError(f"path too long for interpol_modeles (character*256): {tmp_path}")
+        stdin = "".join(f"'{p}'\n" for p in bracket["paths"])
+        stdin += f"'{tmp_path}'\n'{alt_path}'\n{point['teff']}\n{point['logg']}\n{point['feh']}\n.false.\n.false.\n''\n"
+        # interpol_modeles also writes 'modele.sm' into its working directory;
+        # a private one keeps concurrent workers (and the repo) out of each other's way.
+        work_dir = tempfile.mkdtemp(prefix="interpol.", dir=out_dir)
+        try:
+            proc = subprocess.run(
+                [self.config.interpol_path], input=stdin, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=work_dir,
+            )
+            if proc.returncode != 0 or not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+                raise RuntimeError(f"interpol_modeles failed (rc={proc.returncode}):\n{proc.stdout[-2000:]}")
+            os.replace(tmp_path, out_path)
+        finally:
+            for p in (tmp_path, alt_path):
+                if os.path.exists(p):
+                    os.remove(p)
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def interpolated_model_has_nan(path: str) -> bool:
+    """True when an interpol_modeles model has a non-numeric value in its depth table."""
+    with open(path) as fh:
+        header = fh.readline().split()
+        n = int(header[1])
+        for _ in range(n):
+            if "nan" in fh.readline().lower():
+                return True
+    return False
 
 # bsyn allocates muoutp(30) in source/input.f, so at most 30 mu points may be
 # requested per synthesis (see the COS(THETA)/MU-POINTS branch in input.f).
@@ -1811,6 +2174,11 @@ def run_single_synthesis(args):
         synthesis_abundances = {}
         mode_value = None
 
+    interpolate_atmosphere = getattr(config, "atmosphere_selection", "nearest") == "interpolate"
+    if interpolate_atmosphere:
+        # Fixed atmosphere microturbulence; the requested vmicro only enters bsyn.
+        model_turb_str = config.atmosphere_turb_label
+
     # Map turb_str to float for babsma input if needed
     turb_val = _coerce_microturbulence_value(synthesis_turb_raw, fallback=model_turb_str)
 
@@ -1861,7 +2229,9 @@ def run_single_synthesis(args):
         default_output_mode=output_mode,
         default_calculation_mode=calculation_mode,
         atmosphere_turb_labels=atmosphere_turb_labels,
-    ) + mu_stem_tag
+    ) + ("_ai" if interpolate_atmosphere else "") + mu_stem_tag
+    # "_ai" keeps interpolated-atmosphere stems (and their shared COM/contopac
+    # .opac files) apart from nearest-atmosphere runs at the same parameters.
     result_suffix = ".intensity.spec" if output_mode == "Intensity" else ".spec"
     opac_root = os.path.join(config.project_root, config.model_opac_dir)
     base_name = _fit_stem_to_path_limits(
@@ -1896,6 +2266,8 @@ def run_single_synthesis(args):
                     "nlte_ascii_departure_file_abundance": f"{nlte_ascii_info['departure_file_abundance']:+0.3f}",
                     "nlte_ascii_species": nlte_ascii_info["species"],
                     "nlte_ascii_abundance_column": nlte_ascii_info["abundance_column"],
+                    "nlte_ascii_tau_relabelled": "1" if nlte_ascii_info.get("tau_relabelled") else "0",
+                    "nlte_ascii_tau_offset_dex": f"{nlte_ascii_info.get('tau_offset_dex', float('nan')):.2e}",
                 }
             )
         return {
@@ -1919,7 +2291,71 @@ def run_single_synthesis(args):
             "log_path": log_path,
         }
     
-    # Check if output exists and skip if force is False
+    # If exact model doesn't exist, pick a nearest-neighbor MARCS atmosphere (no interpolation).
+    model_input_path = model_path
+    fallback_model_message = ""
+    atm_bracket: Optional[Dict[str, Any]] = None
+    if interpolate_atmosphere:
+        model_lib = ModelInterpolator(config)
+        try:
+            atm_bracket = model_lib.find_interpolation_bracket(
+                teff, logg, feh, model_turb_str,
+                spherical_below_logg=config.atmosphere_spherical_below_logg,
+                max_widen=config.atmosphere_max_widen,
+            )
+            model_input_path = atm_bracket["node_path"] or model_lib.interpolated_atmosphere(
+                atm_bracket, teff, logg, feh, os.path.join(config.tmp_dir, "atmospheres")
+            )
+        except (ValueError, RuntimeError, OSError) as exc:
+            return build_result("error", f"Atmosphere interpolation failed: {exc}")
+    elif not os.path.exists(model_path):
+        model_lib = ModelInterpolator(config)
+        nearest, message = model_lib.find_nearest_model(teff, logg, feh, model_turb_str)
+        if not nearest:
+            return build_result("error", f"Model missing and nearest-neighbor selection failed: {message}")
+        model_input_path = nearest["path"]
+        fallback_model_message = message
+
+    # Record the composition and stellar params of the MARCS atmosphere actually
+    # used (the resolved model file, whether exact or nearest-neighbour) so they
+    # travel with the row. For exact matches these equal the requested params; for
+    # snapped rows they are the grid point the selection was clamped to.
+    marcs_composition = parse_marcs_composition(model_input_path)
+    marcs_atm = parse_marcs_atmosphere_params(model_input_path)
+    if atm_bracket is not None:
+        # The interpolated structure sits at the requested point. Its alpha is
+        # the [Fe/H]-linear blend of the corner models' standard alpha (equal to
+        # the standard ramp unless the bracket was widened across a kink).
+        z_lo, z_hi = atm_bracket["feh"]
+        w = 0.0 if z_hi == z_lo else (feh - z_lo) / (z_hi - z_lo)
+        alpha = (1 - w) * standard_composition_alpha(z_lo) + w * standard_composition_alpha(z_hi)
+        marcs_composition = {
+            "marcs_fe_h": float(feh), "marcs_a_fe": alpha,
+            "marcs_c_fe": 0.0, "marcs_n_fe": 0.0, "marcs_o_fe": alpha,
+        }
+        marcs_atm = {
+            "marcs_teff": float(teff), "marcs_logg": float(logg),
+            "marcs_turb": float(model_turb_str),
+            "marcs_interp": 0.0 if atm_bracket["node_path"] else 1.0 + atm_bracket["widen"],
+        }
+
+    if config.atmosphere_max_snap and atm_bracket is None:
+        snap_problems = atmosphere_snap_violations(
+            {"teff": teff, "logg": logg, "feh": feh},
+            {**marcs_atm, **marcs_composition},
+            config.atmosphere_max_snap,
+        )
+        if snap_problems:
+            return build_result(
+                "error",
+                "Nearest MARCS atmosphere is outside model_atmosphere.max_snap: "
+                + "; ".join(snap_problems)
+                + f" [{os.path.basename(model_input_path)}]",
+            )
+
+    # Check if output exists and skip if force is False. This runs after the
+    # atmosphere is resolved so a reused spectrum (e.g. the other mu-rows of
+    # a shared-mu Intensity point) still reports its MARCS columns.
     expected_outputs = []
     if is_intensity:
         expected_outputs.append(os.path.join(config.output_dir, f"{base_name}.intensity.spec"))
@@ -1939,24 +2375,6 @@ def run_single_synthesis(args):
                 output_path=expected_outputs[0],
                 log_path=log_file,
             )
-    
-    # If exact model doesn't exist, pick a nearest-neighbor MARCS atmosphere (no interpolation).
-    model_input_path = model_path
-    fallback_model_message = ""
-    if not os.path.exists(model_path):
-        model_lib = ModelInterpolator(config)
-        nearest, message = model_lib.find_nearest_model(teff, logg, feh, model_turb_str)
-        if not nearest:
-            return build_result("error", f"Model missing and nearest-neighbor selection failed: {message}")
-        model_input_path = nearest["path"]
-        fallback_model_message = message
-
-    # Record the composition and stellar params of the MARCS atmosphere actually
-    # used (the resolved model file, whether exact or nearest-neighbour) so they
-    # travel with the row. For exact matches these equal the requested params; for
-    # snapped rows they are the grid point the selection was clamped to.
-    marcs_composition = parse_marcs_composition(model_input_path)
-    marcs_atm = parse_marcs_atmosphere_params(model_input_path)
 
     nlte_info_file_for_run = (
         os.path.abspath(str(config.nlte_info_file))
@@ -1993,7 +2411,7 @@ def run_single_synthesis(args):
                 ),
             )
 
-    alpha_fe, r_proc, s_proc, individual_abundance_block = _build_abundance_controls(runtime_abundances)
+    alpha_fe, r_proc, s_proc, individual_abundance_block = _build_abundance_controls(runtime_abundances, feh=feh)
     individual_abundance_count = len(
         [line for line in individual_abundance_block.splitlines() if line.strip()]
     )
@@ -2022,6 +2440,13 @@ def run_single_synthesis(args):
                 "WARNING: requested atmosphere model was not found; "
                 f"requested={model_path} selected={model_input_path} "
                 f"reason={fallback_model_message}\n"
+            )
+        if atm_bracket is not None:
+            log.write(
+                f"Atmosphere: {atm_bracket['geom']} t{model_turb_str} "
+                f"teff={atm_bracket['teff']} logg={atm_bracket['logg']} feh={atm_bracket['feh']} "
+                f"widen={atm_bracket['widen']} model={model_input_path} "
+                f"corners={[os.path.basename(p) for p in atm_bracket['paths']]}\n"
             )
         if nlte_ascii_info is not None:
             log.write(

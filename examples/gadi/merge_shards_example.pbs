@@ -1,0 +1,222 @@
+#!/bin/bash
+# Site-specific directives (project, queue, storage, mail) are NOT set here.
+# Pass them at submit time, e.g.:
+#   qsub -P <project> -q normal -l storage=scratch/<project>+gdata/<project> ...
+# or export PROJECT/QUEUE/STORAGE and use scripts/submit_pipeline.sh.
+#PBS -N ts-merge
+#PBS -l ncpus=4
+#PBS -l mem=16GB
+#PBS -l jobfs=50GB
+#PBS -l walltime=02:00:00
+#PBS -j oe
+
+set -euo pipefail
+cd "${PBS_O_WORKDIR}"
+
+# Thread caps, PYTHON (PYTHON_BIN or mamba env MAMBA_ENV_NAME) and to_bool01.
+_PBS_REPO="${REPO:-${PBS_O_WORKDIR}}"
+[[ "${_PBS_REPO}" == /* ]] || _PBS_REPO="${PBS_O_WORKDIR}/${_PBS_REPO}"
+# shellcheck source=scripts/pbs_env.sh
+source "${_PBS_REPO}/scripts/pbs_env.sh"
+echo "[merge] Python: ${PYTHON}"
+echo "[merge] Mamba env: ${MAMBA_ENV_NAME}"
+echo "[merge] Conda prefix: ${CONDA_PREFIX:-<unset>}"
+
+PROJECT="${PROJECT:-}"
+USER_ID="${USER_ID:-$(whoami)}"
+RUN_ROOT="${RUN_ROOT:-/scratch/${PROJECT:?set RUN_ROOT, or PROJECT for the /scratch default}/${USER_ID}/Turbospectrum_NLTE}"
+REPO="${REPO:-${PBS_O_WORKDIR}}"
+CONFIG_PATH="${CONFIG_PATH:-configs/pipeline/config_pipeline.json}"
+MERGE_CHUNK_ROWS="${MERGE_CHUNK_ROWS:-128}"
+ALLOW_MISSING="${ALLOW_MISSING:-0}"
+ALLOW_INCOMPLETE_PROVENANCE="${ALLOW_INCOMPLETE_PROVENANCE:-0}"
+SKIP_BAD_SHARDS="${SKIP_BAD_SHARDS:-1}"
+DROP_FAILED_ROWS="${DROP_FAILED_ROWS:-1}"  # 0 = reject shards with failed rows
+
+if [[ "${REPO}" != /* ]]; then
+    REPO="${PBS_O_WORKDIR}/${REPO}"
+fi
+REPO="$(cd "${REPO}" >/dev/null 2>&1 && pwd)"
+
+if [[ "${CONFIG_PATH}" != /* ]]; then
+    CONFIG_PATH="${REPO}/${CONFIG_PATH}"
+fi
+
+to_bool01() {
+    local val
+    val="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    case "${val}" in
+        1|true|yes|on) echo 1 ;;
+        *) echo 0 ;;
+    esac
+}
+
+CONFIG_OUTPUTS=""
+if [[ -f "${CONFIG_PATH}" ]]; then
+    CONFIG_OUTPUTS=$(
+        "${PYTHON}" - <<PY
+import json
+import os
+
+cfg_path = os.path.abspath(r"${CONFIG_PATH}")
+cfg_dir = os.path.dirname(cfg_path)
+with open(cfg_path, "r", encoding="utf-8") as handle:
+    cfg = json.load(handle)
+outs = cfg.get("outputs", {}) or {}
+
+def _abs(p):
+    if not p:
+        return ""
+    return p if os.path.isabs(p) else os.path.abspath(os.path.join(cfg_dir, p))
+
+grid = _abs(outs.get("grid_zarr"))
+shard_tmpl = _abs(outs.get("spectra_shard_template"))
+merged = _abs(outs.get("spectra_zarr"))
+shards_dir = os.path.dirname(shard_tmpl) if shard_tmpl else ""
+
+print(grid)
+print(shards_dir)
+print(merged)
+PY
+    )
+fi
+
+# Portable equivalent of `mapfile -t` (mapfile is bash 4+; macOS ships 3.2).
+_cfg_lines=()
+while IFS= read -r _cfg_line; do
+    _cfg_lines+=("${_cfg_line}")
+done <<< "${CONFIG_OUTPUTS}"
+CFG_GRID_ZARR="${_cfg_lines[0]:-}"
+CFG_SHARDS_DIR="${_cfg_lines[1]:-}"
+CFG_MERGED_ZARR="${_cfg_lines[2]:-}"
+
+GRID_ZARR="${GRID_ZARR:-${CFG_GRID_ZARR:-${RUN_ROOT}/outputs/grids/parameter_grid.zarr}}"
+SHARDS_DIR="${SHARDS_DIR:-${CFG_SHARDS_DIR:-${RUN_ROOT}/outputs/shards}}"
+MERGED_ZARR="${MERGED_ZARR:-${CFG_MERGED_ZARR:-${RUN_ROOT}/outputs/zarr/synthesized_spectra.zarr}}"
+TMP_SYSTEM_DIR="${TMP_SYSTEM_DIR:-${RUN_ROOT}/tmp/merge_${PBS_JOBID}}"
+
+if [[ "${GRID_ZARR}" != /* ]]; then
+    GRID_ZARR="${REPO}/${GRID_ZARR}"
+fi
+if [[ "${SHARDS_DIR}" != /* ]]; then
+    SHARDS_DIR="${REPO}/${SHARDS_DIR}"
+fi
+if [[ "${MERGED_ZARR}" != /* ]]; then
+    MERGED_ZARR="${REPO}/${MERGED_ZARR}"
+fi
+if [[ "${TMP_SYSTEM_DIR}" != /* ]]; then
+    TMP_SYSTEM_DIR="${REPO}/${TMP_SYSTEM_DIR}"
+fi
+
+mkdir -p "${TMP_SYSTEM_DIR}" "$(dirname "${MERGED_ZARR}")"
+export TMPDIR="${TMP_SYSTEM_DIR}"
+export TMP="${TMP_SYSTEM_DIR}"
+export TEMP="${TMP_SYSTEM_DIR}"
+
+if ! [[ "${MERGE_CHUNK_ROWS}" =~ ^[0-9]+$ ]] || (( MERGE_CHUNK_ROWS < 1 )); then
+    echo "[merge] ERROR: MERGE_CHUNK_ROWS must be a positive integer." >&2
+    exit 1
+fi
+
+ALLOW_MISSING_BOOL="$(to_bool01 "${ALLOW_MISSING}")"
+ALLOW_INCOMPLETE_PROVENANCE_BOOL="$(to_bool01 "${ALLOW_INCOMPLETE_PROVENANCE}")"
+SKIP_BAD_SHARDS_BOOL="$(to_bool01 "${SKIP_BAD_SHARDS}")"
+ALLOW_MISSING_EFFECTIVE_BOOL="${ALLOW_MISSING_BOOL}"
+
+if [[ "${SKIP_BAD_SHARDS_BOOL}" == "1" && "${ALLOW_MISSING_BOOL}" != "1" ]]; then
+    echo "[merge] WARN: SKIP_BAD_SHARDS=1 enables partial merge semantics so malformed shards can be skipped." >&2
+    ALLOW_MISSING_EFFECTIVE_BOOL=1
+fi
+
+if [[ ! -d "${SHARDS_DIR}" ]]; then
+    echo "[merge] ERROR: shard directory not found: ${SHARDS_DIR}" >&2
+    exit 1
+fi
+
+if [[ ! -d "${GRID_ZARR}" ]]; then
+    echo "[merge] WARN: grid zarr not found: ${GRID_ZARR}" >&2
+    echo "[merge] WARN: proceeding without --grid-zarr; row count will be inferred from shards." >&2
+fi
+
+echo "[merge] Repo: ${REPO}"
+echo "[merge] Config: ${CONFIG_PATH}"
+echo "[merge] Shards: ${SHARDS_DIR}"
+echo "[merge] Grid: ${GRID_ZARR}"
+echo "[merge] Output: ${MERGED_ZARR}"
+echo "[merge] Chunk rows: ${MERGE_CHUNK_ROWS}"
+echo "[merge] Allow partial merge: ${ALLOW_MISSING_EFFECTIVE_BOOL}"
+echo "[merge] Allow incomplete provenance: ${ALLOW_INCOMPLETE_PROVENANCE_BOOL}"
+echo "[merge] Skip malformed/invalid shards: ${SKIP_BAD_SHARDS_BOOL}"
+echo "[merge] TMPDIR: ${TMPDIR}"
+
+MERGE_CMD=(
+    "${PYTHON}" "${REPO}/scripts/merge_spectra_shards.py"
+    --shard-dir "${SHARDS_DIR}"
+    --output-zarr "${MERGED_ZARR}"
+    --chunk-rows "${MERGE_CHUNK_ROWS}"
+    --tmp-dir "${TMPDIR}"
+)
+
+if [[ -d "${GRID_ZARR}" ]]; then
+    MERGE_CMD+=(--grid-zarr "${GRID_ZARR}")
+fi
+
+if [[ "${ALLOW_MISSING_BOOL}" == "1" ]]; then
+    MERGE_CMD+=(--allow-missing --skip-nonexistent-shards)
+fi
+
+if [[ "${SKIP_BAD_SHARDS_BOOL}" == "1" ]]; then
+    MERGE_CMD+=(--skip-invalid-shards)
+    if [[ "${ALLOW_MISSING_BOOL}" != "1" ]]; then
+        MERGE_CMD+=(--allow-missing)
+    fi
+fi
+
+if [[ "${ALLOW_INCOMPLETE_PROVENANCE_BOOL}" == "1" ]]; then
+    MERGE_CMD+=(--allow-incomplete-provenance)
+fi
+
+if [[ "$(to_bool01 "${DROP_FAILED_ROWS}")" != "1" ]]; then
+    MERGE_CMD+=(--fail-on-failed-rows)
+fi
+
+echo "[merge] Running shard merge..."
+"${MERGE_CMD[@]}"
+
+MERGED_MISSING_MODELS="$("${PYTHON}" -c "
+import sys, zarr
+print(int(zarr.open_group(sys.argv[1], mode='r').attrs.get('missing_models', -1)))
+" "${MERGED_ZARR}")"
+MERGE_COMPLETE=0
+if [[ "${MERGED_MISSING_MODELS}" == "0" ]]; then
+    MERGE_COMPLETE=1
+    echo "[merge] Merge complete: ${MERGED_ZARR}"
+else
+    echo "[merge] WARN: PARTIAL merge written to ${MERGED_ZARR}: missing_models=${MERGED_MISSING_MODELS}." >&2
+fi
+
+############################################
+# Post-merge cleanup
+############################################
+
+CLEANUP_SHARDS="${CLEANUP_SHARDS:-1}"
+CLEANUP_TMP="${CLEANUP_TMP:-1}"
+
+if [[ "${CLEANUP_SHARDS}" == "1" ]]; then
+    if (( MERGE_COMPLETE == 1 )); then
+        echo "[merge] Cleaning up shard directory to reclaim inodes: ${SHARDS_DIR}"
+        rm -rf "${SHARDS_DIR}"
+    else
+        # Skipped/missing shards must be re-synthesized; keep the rest for the re-merge.
+        echo "[merge] Partial merge: keeping shard directory ${SHARDS_DIR}"
+    fi
+fi
+
+if [[ "${CLEANUP_TMP}" == "1" && -d "${TMP_SYSTEM_DIR}" ]]; then
+    echo "[merge] Cleaning up tmp directory: ${TMP_SYSTEM_DIR}"
+    rm -rf "${TMP_SYSTEM_DIR}"
+fi
+
+if (( MERGE_COMPLETE == 0 )); then
+    exit 3
+fi

@@ -157,7 +157,8 @@ def main() -> int:
     if not os.path.isdir(_MODEL_ATM):
         print(f"  note: model atmospheres not found at {_MODEL_ATM} (download_data.sh --atmospheres MARCS)")
     if args.workflow == "binary" and not (os.path.isdir(_NLTE_MODEL_ATOMS) and os.path.isdir(_NLTE_DEP_GRIDS)):
-        print(f"  note: NLTE data not found under {os.path.dirname(_NLTE_MODEL_ATOMS)} (download_data.sh --nlte-atoms all)")
+        print("  note: the binary workflow uses one departure file per species for every star; for a grid "
+              "use --workflow ascii with departures from scripts/fetch_nlte_departures.py")
 
     # Optionally repoint the species map at the downloaded data.
     if args.fix_species_map and args.workflow == "binary":

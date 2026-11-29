@@ -221,7 +221,7 @@ Resource directives should use the flat format:
 
 Avoid the `select=1:ncpus=32:mem=64gb` form — it allocates a full node even when packing would suffice.
 
-For multi-socket nodes (e.g. 96-CPU benchmark), `numactl --localalloc` is applied automatically when available (see `pbs_benchmark_workers_96.pbs`).
+For multi-socket nodes (e.g. 96-CPU benchmark), `numactl --localalloc` is applied automatically when available (see `examples/gadi/pbs_benchmark_workers_96.pbs`).
 
 ## Temp & Scratch Policy
 
@@ -245,10 +245,10 @@ Temp survival across runs is considered a bug.
 
 ### Post-Merge Cleanup (Inode Reclamation)
 
-After a successful merge, the shard directory should be removed to reclaim inodes. The PBS merge scripts (`merge_shards_example.pbs`, `turbospectrum_pipeline_example.pbs`) do this automatically unless disabled:
+After a successful merge, the shard directory should be removed to reclaim inodes. The PBS merge scripts (`examples/gadi/merge_shards_example.pbs`, `examples/gadi/turbospectrum_pipeline_example.pbs`) do this automatically unless disabled:
 
 ```bash
-CLEANUP_SHARDS=0 qsub merge_shards_example.pbs   # keep shards after merge
+CLEANUP_SHARDS=0 qsub examples/gadi/merge_shards_example.pbs   # keep shards after merge
 ```
 
 Default behavior: shards are deleted after merge; scratch tmp is cleaned after synthesis.
@@ -341,7 +341,7 @@ Prevent:
 **Your pipeline must support `--output TMP_PATH`.** If it currently writes directly to the final shard path, change that. Atomic rename is one of the biggest stability upgrades possible.
 
 * **`pipeline_from_config.py`**: Pass `--output TMP_PATH` to write to a temp path. The pipeline forwards this as `--output-tmp` to the synthesis scripts.
-* **`run_turbospectrum_shard.py`** and **`synthesize_spectra_from_zarr.py`**: Accept `--output-tmp TMP_PATH`. Write to `TMP_PATH`, then `os.rename(TMP_PATH, final_path)`. The final path is always `--output-zarr`.
+* **`run_turbospectrum_shard.py`** (the only synthesis engine): Accepts `--output-tmp TMP_PATH`. Write to `TMP_PATH`, then `os.rename(TMP_PATH, final_path)`. The final path is always `--output-zarr`.
 * **Same filesystem**: Temp and final paths must be on the same filesystem for true atomic rename. Cross-FS rename does copy+delete (not atomic).
 
 #### 4) Systemic Bug (Many Shards Failing)
@@ -410,14 +410,20 @@ If file count grows faster than shard count, investigate chunk sizes. The author
 
 ## Safety Switches (Strongly Recommended)
 
-The worker should support:
+What exists today (`examples/gadi/turbospectrum_pipeline_example.pbs` env vars / `runtime.*` config keys):
 
-* `--max-shards` (limit per job)
-* `--max-failures` (stop if too many)
-* `--retry N`
-* `--retry-backoff-seconds`
-* `--dry-run` (print planned actions)
-* `--output TMP_PATH` (atomic write: write to temp, then rename to final)
+* `runtime.max_failures` -> `--max-failures`: rows allowed to fail before a shard exits non-zero
+* `runtime.fail_fast_after` -> `--fail-fast-after`: consecutive row failures that abort a shard
+* `SHARD_RETRY_ATTEMPTS` (default 3): per-shard retries in single-job mode, with backoff
+* `CONSECUTIVE_FAILURE_ABORT_THRESHOLD` (default 10): consecutive failed shards that stop the job
+* SIGKILL/OOM: a shard whose worker pool is killed exits 137 and is retried with half the workers
+* `ALLOW_PARTIAL_MERGE=0`: abort instead of merging when shards are missing/invalid; a partial
+  merge otherwise exits 3
+* `DROP_FAILED_ROWS` (default 1): failed rows are dropped at merge and recorded in
+  `dropped_global_index` / `dropped_*` attrs; `0` rejects any shard with a failed row
+* `--output TMP_PATH` (atomic write: write to temp, then rename to final); merge, filter, split,
+  rechunk and grid generation all publish atomically as well
+* `python scripts/shard_status.py ...`: list missing/invalid shards without touching them
 
 These prevent runaway disasters.
 

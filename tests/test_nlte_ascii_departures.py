@@ -22,7 +22,7 @@ from scripts.run_turbospectrum import (
     _resolve_nlte_ascii_runtime_info,
     get_synthesis_output_stem_from_params,
 )
-from scripts.synthesize_spectra_from_zarr import _build_tasks
+from scripts.run_turbospectrum_shard import _build_task_batches
 from scripts.synthesize_regular_grid import _build_regular_columns
 
 
@@ -353,6 +353,7 @@ class NlteAsciiDepartureTests(unittest.TestCase):
                 logg_axis=np.asarray([1.0], dtype=np.float64),
                 feh_axis=np.asarray([-0.5], dtype=np.float64),
                 turbvel_axis=np.asarray(["01"], dtype=object),
+                t_value_options=["01"],
                 mu_axis=None,
                 grid_version="regular-linear-v1",
                 lam_min=8400.0,
@@ -361,14 +362,7 @@ class NlteAsciiDepartureTests(unittest.TestCase):
                 output_mode="Flux",
                 mode="1D",
                 calculation_mode="LTE",
-                abundances={
-                    "a": "+0.00",
-                    "c": "+0.00",
-                    "n": "+0.00",
-                    "o": "+0.00",
-                    "r": "+0.00",
-                    "s": "+0.00",
-                },
+                abundances={k: np.asarray(["+0.00"], dtype=object) for k in ("a", "c", "n", "o", "r", "s")},
                 nlte_ascii_selector=selector,
                 max_rows=100,
             )
@@ -376,7 +370,7 @@ class NlteAsciiDepartureTests(unittest.TestCase):
             self.assertIn("nlte_ascii_departure_dir", columns)
             self.assertEqual(columns["nlte_ascii_departure_species"].tolist(), ["Fe", "Fe"])
 
-    def test_build_tasks_preserves_nlte_ascii_control_keys(self) -> None:
+    def test_task_batches_preserve_nlte_ascii_control_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             selector = normalize_nlte_ascii_selector(
                 directory=tmpdir,
@@ -394,12 +388,13 @@ class NlteAsciiDepartureTests(unittest.TestCase):
                 **build_nlte_ascii_selector_columns(1, selector),
             }
 
-            tasks = _build_tasks(
-                1,
+            batches, _ = _build_task_batches(
+                np.asarray([0]),
                 column_data,
-                SimpleNamespace(output_mode="Flux", nlte=True),
+                batch_size=1,
+                config=SimpleNamespace(output_mode="Flux", nlte=True, mu_sampling={}),
             )
-            row_values = tasks[0][1]
+            row_values = batches[0][0][1]
 
             self.assertEqual(row_values["nlte_ascii_departure_dir"], tmpdir)
             self.assertEqual(row_values["nlte_ascii_departure_species"], "Fe")
@@ -484,6 +479,87 @@ class NlteAsciiDepartureTests(unittest.TestCase):
         self.assertEqual(s_proc, "+0.00")
         self.assertIn(" 26  +7.000", block)
 
+    def test_build_abundance_controls_converts_cno_offsets_to_absolute(self) -> None:
+        # [C/Fe] = +0.30 at [Fe/H] = -0.50 -> A(C) = 8.56 - 0.50 + 0.30; O also gets [alpha/Fe]
+        alpha, _, _, block = _build_abundance_controls(
+            {"a": "+0.20", "c": "+0.30", "n": "0.00", "o": "-0.10"}, feh=-0.5
+        )
+        self.assertEqual(alpha, "+0.20")
+        self.assertIn("  6  +8.360", block)
+        self.assertIn("  7  +7.480", block)
+        self.assertIn("  8  +8.370", block)  # 8.77 - 0.5 + 0.2 - 0.1
+
+    def test_build_abundance_controls_zero_cno_reproduces_bsyn_defaults(self) -> None:
+        _, _, _, block = _build_abundance_controls({"a": "+0.00", "c": "+0.00", "n": "+0.00", "o": "+0.00"}, feh=0.0)
+        self.assertIn("  6  +8.560", block)
+        self.assertIn("  7  +7.980", block)
+        self.assertIn("  8  +8.770", block)
+
+    def test_build_abundance_controls_cno_requires_feh(self) -> None:
+        with self.assertRaises(ValueError):
+            _build_abundance_controls({"c": "+0.10"})
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --------------------------------------------------------------------------- tau alignment
+def _write_model_and_departures(tmp_path, dep_offsets):
+    from textwrap import dedent
+
+    log_tau = [-4.5266, -4.3340, -4.1536, 0.0841]
+    model = tmp_path / "s5500_g+2.0_m1.0_t02_st_z+0.00_a+0.00_c+0.00_n+0.00_o+0.00_r+0.00_s+0.00.mod"
+    rows = "\n".join(f"{k + 1:3d} -5.00 {t: .4f} -1.9E+10  3717.6  6.5E-04  7.3E+00  1.2E+00  0.0E+00"
+                     for k, t in enumerate(log_tau))
+    model.write_text(dedent("""\
+        s5500_g+2.0_m1.0_t02_st_z+0.00
+          4 Number of depth points
+        Model structure
+         k lgTauR  lgTau5    Depth     T        Pe          Pg         Prad       Pturb
+        """) + rows + "\n Assorted logarithmic partial pressures\n")
+    dep = tmp_path / "000001_s5500_abu+7.500.dat"
+    header = "".join("# parameter 1.0 1.0\n" for _ in range(8))
+    taus = "".join(f"{t + d: .8E}\n" for t, d in zip(log_tau, dep_offsets))
+    coeffs = "".join("0.9 1.1\n" for _ in log_tau)
+    dep.write_text(header + "7.500\n4\n2\n" + taus + coeffs)
+    return dep, model, log_tau
+
+
+def test_align_departure_tau_untouched_when_matching(tmp_path):
+    from scripts.nlte_ascii_departures import align_departure_tau
+
+    dep, model, _ = _write_model_and_departures(tmp_path, [0, 0, 0, 0])
+    path, delta = align_departure_tau(str(dep), str(model), tolerance_dex=1e-3, output_root=str(tmp_path / "c"))
+    assert path == str(dep) and delta < 1e-9
+
+
+def test_align_departure_tau_relabels_within_tolerance(tmp_path):
+    from scripts.nlte_ascii_departures import align_departure_tau, read_departure_file_abundance
+
+    dep, model, log_tau = _write_model_and_departures(tmp_path, [0, 1e-4, 3e-4, 0])
+    path, delta = align_departure_tau(str(dep), str(model), tolerance_dex=1e-3, output_root=str(tmp_path / "c"))
+    assert path != str(dep) and abs(delta - 3e-4) < 1e-9
+    src, out = dep.read_text().splitlines(), open(path).read().splitlines()
+    assert len(src) == len(out)
+    assert out[:11] == src[:11]                                   # 8 header lines + abundance/ndep/nlevel
+    assert [float(x) for x in out[11:15]] == log_tau              # depth column now the model's
+    assert out[15:] == src[15:]                                   # departure coefficients unchanged
+    assert read_departure_file_abundance(path) == 7.5
+    assert dep.read_text() == "\n".join(src) + "\n"               # source never modified
+    # Cached: a second call returns the same file.
+    again, _ = align_departure_tau(str(dep), str(model), tolerance_dex=1e-3, output_root=str(tmp_path / "c"))
+    assert again == path
+
+
+def test_align_departure_tau_rejects_beyond_tolerance(tmp_path):
+    import pytest
+
+    from scripts.nlte_ascii_departures import align_departure_tau
+
+    dep, model, _ = _write_model_and_departures(tmp_path, [0, 0, 3e-4, 0])
+    with pytest.raises(ValueError, match="tau_tolerance_dex"):
+        align_departure_tau(str(dep), str(model), tolerance_dex=0, output_root=str(tmp_path / "c"))
+    dep, model, _ = _write_model_and_departures(tmp_path, [0, 0, 0.05, 0])
+    with pytest.raises(ValueError, match="different depth scales"):
+        align_departure_tau(str(dep), str(model), tolerance_dex=1e-3, output_root=str(tmp_path / "c"))

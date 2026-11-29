@@ -1,0 +1,9 @@
+# Core runtime dependencies of the grid / synthesis / merge pipeline (scripts/).
+# Optional extras: requirements-flax-ml.txt (JAX training stack), astropy/pyvo (survey downloaders).
+numpy>=1.24
+zarr>=3          # the code targets the zarr 3 API (needs Python >= 3.11)
+numcodecs
+pyyaml
+pyarrow
+zstandard        # zstd-compressed grid CSVs (the default grid.io.csv_compression)
+polars>=0.20      # with_row_index

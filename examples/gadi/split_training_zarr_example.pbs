@@ -1,0 +1,130 @@
+#!/bin/bash
+# Site-specific directives (project, queue, storage, mail) are NOT set here.
+# Pass them at submit time, e.g.:
+#   qsub -P <project> -q normal -l storage=scratch/<project>+gdata/<project> ...
+# or export PROJECT/QUEUE/STORAGE and use scripts/submit_pipeline.sh.
+#PBS -N zsplit
+#PBS -r y
+#PBS -l ncpus=1
+#PBS -l mem=16GB
+#PBS -l walltime=12:00:00
+#PBS -j oe
+
+# Shuffle-and-split a training .zarr into ~equal-size stores
+# (scripts/split_training_zarr.py). I/O-bound, single-process — 1 cpu is enough.
+#
+# Two modes, auto-detected:
+#
+#   1) Single job – writes all splits sequentially (resumes: existing splits
+#      are skipped, so just resubmit if walltime runs out)
+#      qsub -v INPUT_ZARR=/scratch/.../train.zarr,OUTPUT_DIR=/scratch/.../splits split_training_zarr_example.pbs
+#
+#   2) Array job – splits are dealt round-robin across the array tasks, so
+#      the array can be SMALLER than the split count (e.g. 34 splits over
+#      10 tasks: task k writes splits k, k+10, k+20, ...). Any range works:
+#      qsub -J 0-9 -v INPUT_ZARR=...,OUTPUT_DIR=... split_training_zarr_example.pbs
+#      The task count is inferred from the PBS array range; override with
+#      TASK_COUNT=N if needed.
+#
+# Useful -v knobs (all optional):
+#   TARGET_GB=10        target size per split in GiB (on-disk basis)
+#   SIZE_BASIS=disk     disk (compressed) | logical (uncompressed)
+#   NUM_SPLITS=N        override sizing: exact number of splits
+#   ROWS_PER_SPLIT=R    override sizing: exact rows per split
+#   SEED=0              shuffle seed — MUST match across array tasks
+#   SHUFFLE=global      global (row-level) | block (whole source chunks; far less I/O)
+#   PREFIX=name         output store name prefix
+#   BATCH_ROWS=N        rows per streamed read batch
+#   CHUNK_ROWS=N        output row chunking
+#   DRY_RUN=1           print the split plan and exit
+
+set -euo pipefail
+cd "${PBS_O_WORKDIR}"
+
+TAG="zsplit"
+
+# Thread caps, PYTHON (PYTHON_BIN or mamba env MAMBA_ENV_NAME) and to_bool01.
+_PBS_REPO="${REPO:-${PBS_O_WORKDIR}}"
+[[ "${_PBS_REPO}" == /* ]] || _PBS_REPO="${PBS_O_WORKDIR}/${_PBS_REPO}"
+# shellcheck source=scripts/pbs_env.sh
+source "${_PBS_REPO}/scripts/pbs_env.sh"
+echo "[${TAG}] Python: ${PYTHON}"
+
+############################################
+# Variables
+############################################
+
+REPO="${REPO:-${PBS_O_WORKDIR}}"
+if [[ "${REPO}" != /* ]]; then
+    REPO="${PBS_O_WORKDIR}/${REPO}"
+fi
+REPO="$(cd "${REPO}" >/dev/null 2>&1 && pwd)"
+
+INPUT_ZARR="${INPUT_ZARR:-}"
+OUTPUT_DIR="${OUTPUT_DIR:-}"
+TARGET_GB="${TARGET_GB:-10}"
+SIZE_BASIS="${SIZE_BASIS:-disk}"
+SEED="${SEED:-0}"
+
+if [[ -z "${INPUT_ZARR}" ]]; then
+    echo "[${TAG}] ERROR: INPUT_ZARR is required (qsub -v INPUT_ZARR=/path/to/train.zarr,...)." >&2
+    exit 1
+fi
+if [[ -z "${OUTPUT_DIR}" ]]; then
+    echo "[${TAG}] ERROR: OUTPUT_DIR is required (qsub -v OUTPUT_DIR=/path/to/splits,...)." >&2
+    exit 1
+fi
+if [[ ! -d "${INPUT_ZARR}" ]]; then
+    echo "[${TAG}] ERROR: input zarr not found: ${INPUT_ZARR}" >&2
+    exit 1
+fi
+
+CMD=(
+    "${PYTHON}" "${REPO}/scripts/split_training_zarr.py"
+    --input "${INPUT_ZARR}"
+    --output-dir "${OUTPUT_DIR}"
+    --target-gb "${TARGET_GB}"
+    --size-basis "${SIZE_BASIS}"
+    --seed "${SEED}"
+)
+
+if [[ -n "${NUM_SPLITS:-}" ]];     then CMD+=(--num-splits "${NUM_SPLITS}"); fi
+if [[ -n "${ROWS_PER_SPLIT:-}" ]]; then CMD+=(--rows-per-split "${ROWS_PER_SPLIT}"); fi
+if [[ -n "${PREFIX:-}" ]];         then CMD+=(--prefix "${PREFIX}"); fi
+if [[ -n "${BATCH_ROWS:-}" ]];     then CMD+=(--batch-rows "${BATCH_ROWS}"); fi
+if [[ -n "${CHUNK_ROWS:-}" ]];     then CMD+=(--chunk-rows "${CHUNK_ROWS}"); fi
+if [[ -n "${SHUFFLE:-}" ]];        then CMD+=(--shuffle "${SHUFFLE}"); fi
+if [[ "${DRY_RUN:-0}" == "1" ]];   then CMD+=(--dry-run); fi
+
+############################################
+# Mode detection
+############################################
+
+if [[ -n "${PBS_ARRAY_INDEX:-}" ]]; then
+    # Task k of T handles splits k, k+T, k+2T, ... where k is the task's
+    # ordinal within the submitted range (so -J 1-10 or -J 0-18:2 work too).
+    # PBS Pro subjob ids carry no range, hence scripts/pbs_array_range.py
+    # (qstat fallback). TASK_COUNT env overrides the count.
+    read -r _arr_start _arr_end _arr_step <<< "$("${PYTHON}" "${REPO}/scripts/pbs_array_range.py" 2>/dev/null || true)"
+    TASK_COUNT="${TASK_COUNT:-}"
+    if [[ -n "${_arr_start:-}" ]]; then
+        TASK_ORDINAL=$(( (PBS_ARRAY_INDEX - _arr_start) / _arr_step ))
+        : "${TASK_COUNT:=$(( (_arr_end - _arr_start) / _arr_step + 1 ))}"
+    else
+        TASK_ORDINAL="${PBS_ARRAY_INDEX}"
+    fi
+    if ! [[ "${TASK_COUNT}" =~ ^[0-9]+$ ]] || (( TASK_COUNT < 1 )); then
+        echo "[${TAG}] ERROR: could not determine the array size; pass TASK_COUNT (qsub -J 0-9 -v TASK_COUNT=10,...)." >&2
+        exit 1
+    fi
+    echo "[${TAG}] Mode: array task ordinal ${TASK_ORDINAL} of ${TASK_COUNT} (PBS index ${PBS_ARRAY_INDEX}, seed ${SEED})"
+    CMD+=(--split-index "${TASK_ORDINAL}" --split-stride "${TASK_COUNT}")
+else
+    echo "[${TAG}] Mode: single job (all splits)"
+fi
+
+echo "[${TAG}] Input:  ${INPUT_ZARR}"
+echo "[${TAG}] Output: ${OUTPUT_DIR}"
+
+"${CMD[@]}"
+echo "[${TAG}] Done."
