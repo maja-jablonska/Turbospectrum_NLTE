@@ -83,6 +83,22 @@ class LinelistExpansionTests(unittest.TestCase):
 
         self.assertEqual(lines, [self.alpha, self.beta])
 
+    def test_different_line_list_sets_never_share_a_list_file(self) -> None:
+        """Runs sharing tmp_dir must not overwrite each other's list (it used to be a fixed linelists.txt)."""
+        tmp_dir = os.path.join(self.project_root, "tmp")
+        with contextlib.redirect_stdout(io.StringIO()):
+            both = TurbospectrumConfig(project_root=self.project_root, linelist_path=self.linelist_root,
+                                       linelist_files=["molecules/*"], tmp_dir=tmp_dir)
+            one = TurbospectrumConfig(project_root=self.project_root, linelist_path=self.linelist_root,
+                                      linelist_files=["molecules/alpha.bsyn"], tmp_dir=tmp_dir)
+        path_both, path_one = create_linelist_file(both), create_linelist_file(one)
+        self.assertNotEqual(path_both, path_one)
+        self.assertEqual(create_linelist_file(both), path_both)  # same set -> same file
+        with open(path_both, encoding="utf-8") as handle:
+            self.assertEqual(handle.read().split(), [self.alpha, self.beta])
+        with open(path_one, encoding="utf-8") as handle:
+            self.assertEqual(handle.read().split(), [self.alpha])
+
     def test_validate_linelist_files_rejects_missing_paths(self) -> None:
         with self.assertRaises(LinelistValidationError) as exc_info:
             validate_linelist_files(self.linelist_root, ["missing_file.bsyn"])

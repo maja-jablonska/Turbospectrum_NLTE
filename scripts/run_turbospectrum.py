@@ -1049,15 +1049,23 @@ def validate_linelist_files(linelist_path: str, linelist_files: Optional[List[st
 
 def create_linelist_file(config: TurbospectrumConfig) -> str:
     """Creates a file containing the list of linelists to use."""
-    list_file_path = os.path.join(config.tmp_dir, "linelists.txt")
     # TS_LINELIST_ROOT: a node-local copy of the linelist directory (e.g. staged to $PBS_JOBFS by the
     # job script) that bsyn reads instead of config.linelist_path. Only the list handed to bsyn
     # changes; the config, its hash and the provenance checksums still refer to config.linelist_path.
     linelist_root = os.environ.get("TS_LINELIST_ROOT", "").strip() or config.linelist_path
-    with open(list_file_path, "w") as f:
-        for path in validate_linelist_files(linelist_root, config.linelist_files):
-            f.write(f"{path}\n") # Turbospectrum does not want quotes in the list file apparently
-            
+    # Turbospectrum does not want quotes in the list file.
+    content = "".join(f"{path}\n" for path in validate_linelist_files(linelist_root, config.linelist_files))
+    # Name the file by its content and write it atomically: tmp_dir is often shared (the default
+    # runs/local-dev/tmp, or one directory for all shards of a run), and a fixed "linelists.txt"
+    # let one run overwrite another's list, or a bsyn call read a half-written file.
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+    list_file_path = os.path.join(config.tmp_dir, f"linelists_{digest}.txt")
+    if not os.path.isfile(list_file_path):
+        os.makedirs(config.tmp_dir, exist_ok=True)
+        tmp = f"{list_file_path}.tmp-{os.getpid()}"
+        with open(tmp, "w") as f:
+            f.write(content)
+        os.replace(tmp, list_file_path)
     return list_file_path
 
 def standard_composition_alpha(feh) -> float:
