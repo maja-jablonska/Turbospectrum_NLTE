@@ -6,6 +6,13 @@ A config-driven, restartable Python pipeline around the **Turbospectrum** LTE/NL
 radiative-transfer code, for generating **large synthetic stellar spectral grids**
 (10^4 to 10^6 spectra) for machine-learning emulators and training sets.
 
+> [!IMPORTANT]
+> **This is a utility wrapper. All the physics is Turbospectrum.** Every spectrum this pipeline produces is
+> computed by Turbospectrum (Bertrand Plez et al.); the wrapper only prepares inputs, runs the code many times and
+> collects the results. **If you use it, cite the original Turbospectrum papers**: Alvarez & Plez (1998),
+> Plez (2012) and, for NLTE and this version of the code, Gerber et al. (2023), plus the line lists, model
+> atmospheres and NLTE model atoms your configuration uses. Full list in [Citing](#citing).
+
 What the wrapper adds on top of Turbospectrum:
 
 - **One config file per grid.** Latin-hypercube (ML) or regular Cartesian sampling, wavelength window,
@@ -21,9 +28,9 @@ What the wrapper adds on top of Turbospectrum:
 - **MARCS atmosphere handling.** Nearest-model selection or on-the-fly interpolation, with grid-bounds warnings.
 
 The Fortran code in `source/` is **Turbospectrum (v20, with NLTE)** by Bertrand Plez (LUPM, Montpellier),
-in collaboration with Jeff Gerber, Ekaterina Magg and Maria Bergemann. It is included unchanged in
-scope. The Python wrapper (`scripts/`, `configs/`, `tests/`) is by Maja Jablonska. See
-[Citing](#citing) if you use either.
+in collaboration with Jeff Gerber, Ekaterina Magg and Maria Bergemann; the upstream repository is
+[bertrandplez/Turbospectrum_NLTE](https://github.com/bertrandplez/Turbospectrum_NLTE) and its documentation is in
+`DOC/`. The Python wrapper (`scripts/`, `configs/`, `tests/`, `notebooks/`) is by Maja Jablonska.
 
 > **Status:** used in production for HARPS-range FGK(M) grids on NCI Gadi (PBS). Local runs work on
 > Linux/macOS. PBS templates for Gadi live in `examples/gadi/`; other schedulers (e.g. Slurm) can
@@ -53,15 +60,28 @@ z["flux"].shape, z["wavelength"][:5], list(z["param_names"][:])
 
 ## Citing
 
-If you use this pipeline, please cite Turbospectrum and its NLTE implementation:
+**Cite Turbospectrum, not (only) this wrapper.** The spectra are Turbospectrum's; this repository is a utility
+that runs it at scale. Following the Credits section of the Turbospectrum documentation
+(`DOC/Turbospectrum_v20_Documentation_v6.pdf`), please cite:
 
+**The code**
+- Alvarez, R. & Plez, B. 1998, A&A, 330, 1109
 - Plez, B. 2012, *Turbospectrum: Code for spectral synthesis*, Astrophysics Source Code Library, ascl:1205.004
-- Gerber, J. M., Magg, E., Plez, B., Bergemann, M., et al. 2023, A&A, 669, A43
-  (*Non-LTE radiative transfer with Turbospectrum*)
+- Gerber, J. M., Magg, E., Plez, B., et al. 2023, A&A, 669, A43: NLTE in Turbospectrum (v20), the version included here
 
-and this repository (see `CITATION.cff`, which also feeds GitHub's "Cite this repository" button). Please also
-cite the model atmospheres (e.g. MARCS: Gustafsson et al. 2008), line lists (e.g. VALD, Gaia-ESO) and NLTE
-model atoms/departure grids that your configuration uses.
+**The data your configuration uses**
+- Line lists: the Gaia-ESO line list, Heiter, U., Lind, K., Bergemann, M., et al. 2021, A&A, 645, A106, with the
+  updates described in Magg, E., Bergemann, M., Serenelli, A., et al. 2022, A&A, 661, A140; VALD (Ryabchikova, T.,
+  Piskunov, N., Kurucz, R. L., et al. 2015, Phys. Scr., 90, 054005); and the original sources of the atomic and
+  molecular data (Turbospectrum documentation, Sec. 6.2)
+- Model atmospheres: MARCS, Gustafsson, B., Edvardsson, B., Eriksson, K., et al. 2008, A&A, 486, 951
+- NLTE: the model atom and departure-coefficient papers for each element you treat in NLTE (H, O, Na, Mg, Si, Ca,
+  Ti, Mn, Fe, Co, Ni, Sr, Ba, ...), listed in the documentation's Credits section and collected, ready for LaTeX,
+  in `DOC/public-ref-NLTE-TS.bib`
+
+**This wrapper** (optional, as software you used): see `CITATION.cff`. GitHub's "Cite this repository" button
+deliberately shows Gerber et al. (2023) as the preferred citation; the file also holds the wrapper's own
+metadata and the other papers above.
 
 ## Related wrappers
 

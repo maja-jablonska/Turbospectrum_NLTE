@@ -1,10 +1,13 @@
 cff-version: 1.2.0
 message: >-
-  If you use this software, please cite it as below, together with the
-  Turbospectrum references listed under "references". This repository is a
-  pipeline around Turbospectrum (Bertrand Plez et al.), which it includes;
-  the Fortran code and its NLTE implementation are credited in the references.
-title: "Turbospectrum NLTE + ML grid pipeline"
+  This repository is a utility wrapper: every spectrum it produces is computed
+  by Turbospectrum (Bertrand Plez et al.). Please cite the original
+  Turbospectrum papers: the preferred citation below (Gerber et al. 2023, NLTE
+  Turbospectrum v20, the version included here) together with Alvarez & Plez
+  (1998) and Plez (2012), listed under references. Also cite the line lists,
+  model atmospheres and NLTE model atoms your configuration uses (see the
+  README and DOC/public-ref-NLTE-TS.bib). Citing the wrapper itself is optional.
+title: "Turbospectrum NLTE + ML grid pipeline (utility wrapper around Turbospectrum)"
 type: software
 authors:
   - family-names: Jablonska
@@ -12,6 +15,11 @@ authors:
 version: 1.0.0
 license: GPL-3.0
 repository-code: "https://github.com/maja-jablonska/Turbospectrum_NLTE"
+abstract: >-
+  A config-driven Python wrapper that runs the Turbospectrum LTE/NLTE spectral
+  synthesis code over large parameter grids (sharded, restartable, Zarr output
+  with provenance) to produce training data for machine-learning emulators.
+  The physics is entirely Turbospectrum's.
 keywords:
   - stellar spectroscopy
   - spectral synthesis
@@ -19,7 +27,33 @@ keywords:
   - radiative transfer
   - machine learning
   - emulator training data
+preferred-citation:
+  type: article
+  title: "Non-LTE radiative transfer with Turbospectrum"
+  authors:
+    - family-names: Gerber
+      given-names: Jeffrey M.
+    - family-names: Magg
+      given-names: Ekaterina
+    - family-names: Plez
+      given-names: Bertrand
+    - name: "et al."
+  journal: "Astronomy & Astrophysics"
+  volume: 669
+  start: A43
+  year: 2023
 references:
+  - type: article
+    title: "Near-infrared narrow-band photometry of M-giant and Mira stars: models meet observations"
+    authors:
+      - family-names: Alvarez
+        given-names: R.
+      - family-names: Plez
+        given-names: Bertrand
+    journal: "Astronomy & Astrophysics"
+    volume: 330
+    start: 1109
+    year: 1998
   - type: software
     title: "Turbospectrum: Code for spectral synthesis"
     authors:
@@ -30,17 +64,58 @@ references:
       - type: other
         value: "ascl:1205.004"
   - type: article
-    title: "Non-LTE radiative transfer with Turbospectrum"
+    title: "Atomic data for the Gaia-ESO Survey"
     authors:
-      - family-names: Gerber
-        given-names: Jeffrey M.
+      - family-names: Heiter
+        given-names: U.
+      - family-names: Lind
+        given-names: K.
+      - family-names: Bergemann
+        given-names: M.
+      - name: "et al."
+    journal: "Astronomy & Astrophysics"
+    volume: 645
+    start: A106
+    year: 2021
+  - type: article
+    title: "Observational constraints on the origin of the elements. IV. Standard composition of the Sun"
+    authors:
       - family-names: Magg
         given-names: Ekaterina
-      - family-names: Plez
-        given-names: Bertrand
       - family-names: Bergemann
         given-names: Maria
+      - family-names: Serenelli
+        given-names: Aldo
+      - name: "et al."
     journal: "Astronomy & Astrophysics"
-    volume: 669
-    start: A43
-    year: 2023
+    volume: 661
+    start: A140
+    year: 2022
+  - type: article
+    title: "A grid of MARCS model atmospheres for late-type stars. I. Methods and general properties"
+    authors:
+      - family-names: Gustafsson
+        given-names: B.
+      - family-names: Edvardsson
+        given-names: B.
+      - family-names: Eriksson
+        given-names: K.
+      - name: "et al."
+    journal: "Astronomy & Astrophysics"
+    volume: 486
+    start: 951
+    year: 2008
+  - type: article
+    title: "A major upgrade of the VALD database"
+    authors:
+      - family-names: Ryabchikova
+        given-names: T.
+      - family-names: Piskunov
+        given-names: N.
+      - family-names: Kurucz
+        given-names: R. L.
+      - name: "et al."
+    journal: "Physica Scripta"
+    volume: 90
+    start: "054005"
+    year: 2015

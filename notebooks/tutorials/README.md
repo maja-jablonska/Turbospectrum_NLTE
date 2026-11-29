@@ -2,6 +2,9 @@
 
 Executed notebooks. Every output and figure shown was produced by the code above it, on a laptop.
 
+Every spectrum in these tutorials is computed by Turbospectrum; the pipeline is a wrapper around it. If you use
+results like these, cite the Turbospectrum papers and the data you used (see [Citing](../../README.md#citing)).
+
 | notebook | what you learn | runtime |
 |---|---|---|
 | [01_first_grid.ipynb](01_first_grid.ipynb) | Config anatomy, Latin-hypercube vs regular grids, line lists (`"auto"`, hydrogen), what's in the output Zarr store, nearest vs interpolated MARCS atmospheres, fetching one spectrum | ~3 min |
