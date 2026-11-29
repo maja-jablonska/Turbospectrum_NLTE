@@ -38,8 +38,9 @@ HEADER = re.compile(r"^'\s*([\d.]+)\s*'\s+\d+\s+(\d+)\s*$")
 COVERAGE_GAP = 25.0
 # Molecule lists are trimmed to the synthesis window plus this margin so edge line wings are kept.
 DEFAULT_MARGIN = 25.0
-INDEX_VERSION = 2
+INDEX_VERSION = 3
 _SKIP_DIR_PREFIXES = ("obsolete", "convert", ".")
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 # ----------------------------------------------------------------------------- reading
@@ -104,7 +105,31 @@ def scan_file(path: str) -> Dict[str, Any]:
         # bsyn computes H I lines (with Stark broadening) only from a species-1 block,
         # such as the one in DATA/Hlinedata; the atomic GES/VALD lists have none.
         "hydrogen": any(abs(float(c) - 1.0) < 1e-6 for c in species),
+        # Lines per 1 A bin from int(min): enough to count lines in any window without rereading.
+        "hist_start": int(np.floor(arr.min())) if arr.size else 0,
+        "hist": np.bincount((arr - np.floor(arr.min())).astype(int)).tolist() if arr.size else [],
     }
+
+
+def lines_between(info: Dict[str, Any], lo: float, hi: float) -> int:
+    """Number of lines of a scanned file with lo <= lambda < hi (1 A bins; edge bins prorated)."""
+    hist, start = info.get("hist") or [], info.get("hist_start", 0)
+    total = 0.0
+    for k in range(max(0, int(np.floor(lo)) - start), min(len(hist), int(np.ceil(hi)) - start)):
+        a, b = start + k, start + k + 1
+        total += hist[k] * max(0.0, min(b, hi) - max(a, lo))
+    return int(round(total))
+
+
+def skipped_folders(directory: str) -> List[str]:
+    """Sub-folders that scans ignore (obsolete releases, conversion tools)."""
+    out = []
+    for root, dirs, _files in os.walk(directory):
+        for d in sorted(dirs):
+            if d.strip().lower().startswith(_SKIP_DIR_PREFIXES) and not d.startswith("."):
+                out.append(os.path.relpath(os.path.join(root, d), directory))
+        dirs[:] = [d for d in dirs if not d.strip().lower().startswith(_SKIP_DIR_PREFIXES)]
+    return out
 
 
 def _candidate_files(directory: str) -> List[str]:
@@ -285,6 +310,172 @@ def cache_dir_for(linelist_dir: str, fallback: str) -> str:
         return fallback
 
 
+def _cov_text(info: Dict[str, Any]) -> str:
+    cov = info.get("coverage") or []
+    text = ", ".join(f"{a:.0f}-{b:.0f}" for a, b in cov[:3])
+    return text + (f", +{len(cov) - 3} more" if len(cov) > 3 else "")
+
+
+def plan_linelists(
+    linelist_dir: str,
+    lo: float,
+    hi: float,
+    *,
+    cache_dir: str,
+    explicit: Optional[Sequence[str]] = None,
+    molecules: Any = False,
+    hydrogen: Any = None,
+    margin: float = DEFAULT_MARGIN,
+) -> Tuple[List[str], Dict[str, Any]]:
+    """Decide which line lists bsyn reads for the window lo..hi, and explain every decision.
+
+    ``explicit`` is the resolved ``linelist_files`` list (absolute paths), or None for
+    ``"auto"``. ``hydrogen``: a path to add (auto only), False for "deliberately off"
+    (no warning), or None (not added; warn if no used list has H I lines). Returns ``(files handed to bsyn, report)``. The report lists every
+    line list found under ``linelist_dir`` (and every explicit file), whether it is
+    used, why, what it covers and how many lines it has in the window, plus warnings.
+    Format it with :func:`format_report`.
+    """
+    linelist_dir = os.path.abspath(linelist_dir)
+    index = scan_directory(linelist_dir, os.path.join(cache_dir, "index.json"))
+    auto = explicit is None
+    if auto and not index:
+        raise FileNotFoundError(f"no Turbospectrum line lists found under {linelist_dir} "
+                                "(./scripts/download_data.sh --linelists)")
+    sel_lo, sel_hi = lo - margin, hi + margin
+    warnings: List[str] = []
+    rows: Dict[str, Dict[str, Any]] = {}
+
+    def row(path: str, info: Dict[str, Any], used: bool, reason: str, bsyn_path: Optional[str] = None) -> None:
+        kind = "hydrogen" if info.get("hydrogen") and info.get("n_species") == 1 else info["kind"]
+        rel = os.path.relpath(path, linelist_dir)
+        if rel.startswith(".."):  # e.g. DATA/Hlinedata: show it relative to the repository
+            repo_rel = os.path.relpath(path, _REPO_ROOT)
+            rel = repo_rel if not repo_rel.startswith("..") else path
+        covers = f"{info['min']:.0f}-{info['max']:.0f}" if kind == "hydrogen" else _cov_text(info)
+        rows[path] = {
+            "file": rel,
+            "path": path, "kind": kind, "used": used, "reason": reason,
+            "covers": covers, "lines_total": info["n_lines"],
+            "lines_in_window": lines_between(info, lo, hi),
+            "bsyn_reads": bsyn_path if used else None,
+        }
+
+    if auto:
+        chosen = select_auto(index, sel_lo, sel_hi, molecules=molecules)
+        if not chosen["atomic"]:
+            raise FileNotFoundError(f"no atomic line list under {linelist_dir} covers {lo:g}-{hi:g} A")
+        files = list(chosen["atomic"])
+        for p in chosen["atomic"]:
+            n_in, n_sel = lines_between(index[p], lo, hi), lines_between(index[p], sel_lo, sel_hi)
+            reason = ("atomic lines in the window" if n_in else
+                      f"none in the window, {n_sel:,} in the margin (wings of lines just outside)")
+            row(p, index[p], True, reason, p)
+        h_used = any(index[p].get("hydrogen") for p in chosen["atomic"])
+        if hydrogen and not h_used:
+            if not os.path.isfile(hydrogen):
+                raise FileNotFoundError(f"hydrogen line list not found: {hydrogen}")
+            hpath = os.path.abspath(hydrogen)
+            files.append(hpath)
+            row(hpath, scan_file(hpath), True, "H I lines (Balmer, Paschen, ...); no atomic list has them", hpath)
+            h_used = True
+        for src in chosen["molecular"]:
+            out = trimmed_copy(src, cache_dir, sel_lo, sel_hi)
+            if out:
+                files.append(out)
+                row(src, index[src], True, f"molecules on; bsyn reads a copy cut to {sel_lo:g}-{sel_hi:g} A", out)
+        frags = None if molecules in (True, False, None) else [str(m).lower() for m in molecules]
+        for p, info in index.items():
+            if p in rows:
+                continue
+            inside = _overlap(info["coverage"], sel_lo, sel_hi) > 0
+            if info["kind"] == "molecular":
+                if not molecules:
+                    reason = 'molecules are off ("molecules": true adds them)'
+                elif not inside:
+                    reason = "no lines in the window"
+                elif frags is not None:
+                    reason = f"not in \"molecules\": {list(molecules)}"
+                else:
+                    reason = "no lines in the window"
+            else:
+                reason = "no lines in the window" if not inside else "not selected"
+            row(p, info, False, reason)
+        if molecules and not chosen["molecular"]:
+            warnings.append(f"molecules requested but no molecular list has lines in {sel_lo:g}-{sel_hi:g} A")
+    else:
+        files = list(explicit)
+        for p in files:
+            info = index.get(p)
+            if info is None and os.path.isfile(p):
+                try:
+                    info = scan_file(p)
+                except (ValueError, zipfile.BadZipFile, UnicodeDecodeError, IndexError):
+                    info = None
+            if info is None:
+                rows[p] = {"file": p, "path": p, "kind": "?", "used": True, "reason": "listed in linelist_files (not a readable line list)",
+                           "covers": "", "lines_total": 0, "lines_in_window": 0, "bsyn_reads": p}
+                warnings.append(f"{os.path.basename(p)} could not be read as a line list")
+                continue
+            if p.endswith(".zip"):
+                warnings.append(f"{os.path.basename(p)} is zipped; bsyn cannot read it (use \"molecules\" with \"auto\")")
+            row(p, info, True, "listed in linelist_files", p)
+            index.setdefault(p, info)
+        for p, info in index.items():
+            if p in rows:
+                continue
+            inside = _overlap(info["coverage"], sel_lo, sel_hi) > 0
+            row(p, info, False, "not in linelist_files; has lines in the window" if inside else "not in linelist_files")
+        h_used = any(index.get(p, {}).get("hydrogen") for p in files)
+
+    used_atomic = [p for p in files if p in index and index[p]["kind"] == "atomic"]
+    warnings.extend(coverage_warnings(used_atomic, index, lo, hi))
+    if not h_used and hydrogen is not False:
+        warnings.append(hydrogen_warning(files, index) or "")
+    report = {
+        "window": [lo, hi], "margin": margin, "selection_window": [sel_lo, sel_hi],
+        "mode": "auto" if auto else "explicit", "linelist_path": linelist_dir,
+        "settings": {"molecules": molecules, "hydrogen": hydrogen if hydrogen else False},
+        "files": sorted(rows.values(), key=lambda r: (not r["used"], r["kind"], r["file"])),
+        "bsyn_reads": [rows[p]["bsyn_reads"] for p in rows if rows[p]["used"]],
+        "skipped_folders": skipped_folders(linelist_dir) if os.path.isdir(linelist_dir) else [],
+        "warnings": [w for w in warnings if w],
+    }
+    return files, report
+
+
+def format_report(report: Dict[str, Any], *, collapse_unused_molecules: bool = True) -> List[str]:
+    """Human-readable lines for a :func:`plan_linelists` report."""
+    lo, hi = report["window"]
+    slo, shi = report["selection_window"]
+    mode = '"auto"' if report["mode"] == "auto" else "an explicit list"
+    out = [f"Line lists for {lo:g}-{hi:g} A, from linelist_files = {mode}",
+           f"  folder: {report['linelist_path']}",
+           f"  files are chosen on {slo:g}-{shi:g} A (the window +/- {report['margin']:g} A margin for line wings)",
+           f"  {'used':4s}  {'kind':9s}  {'lines in ' + format(lo, 'g') + '-' + format(hi, 'g'):>18s}  {'file':52s}  {'covers [A]':26s}  why"]
+    unused_mol = [r for r in report["files"] if not r["used"] and r["kind"] == "molecular"]
+    for r in report["files"]:
+        if collapse_unused_molecules and len(unused_mol) > 3 and r in unused_mol:
+            continue
+        out.append(f"  {'YES' if r['used'] else 'no':4s}  {r['kind']:9s}  {r['lines_in_window']:18,d}  "
+                   f"{r['file'][:52]:52s}  {r['covers'][:26]:26s}  {r['reason']}")
+    if collapse_unused_molecules and len(unused_mol) > 3:
+        base = sorted({r["reason"].replace("; has lines in the window", "") for r in unused_mol})
+        with_lines = sum(1 for r in unused_mol if r["lines_in_window"])
+        reasons = base + ([f"{with_lines} of them have lines in the window"] if with_lines else [])
+        folders = sorted({os.path.dirname(r["file"]) or "." for r in unused_mol})
+        out.append(f"  {'no':4s}  {'molecular':9s}  {sum(r['lines_in_window'] for r in unused_mol):18,d}  "
+                   f"{(str(len(unused_mol)) + ' lists in ' + ', '.join(folders))[:52]:52s}  {'':26s}  {'; '.join(reasons)}")
+    if report["skipped_folders"]:
+        out.append(f"  folders not scanned: {', '.join(report['skipped_folders'])}")
+    n = len(report["bsyn_reads"])
+    out.append(f"  -> bsyn reads {n} file{'s' if n != 1 else ''}"
+               f" ({sum(r['lines_in_window'] for r in report['files'] if r['used']):,} lines in the window)")
+    for w in report["warnings"]:
+        out.append(f"  WARNING: {w}")
+    return out
+
+
 def resolve_auto(
     linelist_dir: str,
     lo: float,
@@ -295,37 +486,10 @@ def resolve_auto(
     margin: float = DEFAULT_MARGIN,
     hydrogen: Optional[str] = None,
 ) -> Tuple[List[str], List[str]]:
-    """(absolute files for bsyn, notes) for ``linelist_files: "auto"``.
-
-    ``cache_dir`` holds the scan index and the trimmed molecular lists; pass
-    :func:`cache_dir_for` to share it between runs. ``hydrogen`` is the path of a
-    hydrogen line list (normally ``DATA/Hlinedata``) to add unless a selected
-    atomic list already has H I lines; None leaves hydrogen out.
-    """
-    index = scan_directory(linelist_dir, os.path.join(cache_dir, "index.json"))
-    if not index:
-        raise FileNotFoundError(f"no Turbospectrum line lists found under {linelist_dir} "
-                                "(./scripts/download_data.sh --linelists)")
-    chosen = select_auto(index, lo - margin, hi + margin, molecules=molecules)
-    if not chosen["atomic"]:
-        raise FileNotFoundError(f"no atomic line list under {linelist_dir} covers {lo:g}-{hi:g} A")
-    files = list(chosen["atomic"])
-    notes = [f"atomic: {os.path.basename(p)}" for p in chosen["atomic"]]
-    if hydrogen and not any(index[p].get("hydrogen") for p in chosen["atomic"]):
-        if not os.path.isfile(hydrogen):
-            raise FileNotFoundError(f"hydrogen line list not found: {hydrogen}")
-        files.append(os.path.abspath(hydrogen))
-        notes.append(f"hydrogen: {os.path.basename(hydrogen)}")
-    if molecules and not chosen["molecular"]:
-        notes.append(f"molecules requested but no molecular list covers {lo:g}-{hi:g} A")
-    for src in chosen["molecular"]:
-        out = trimmed_copy(src, cache_dir, lo - margin, hi + margin)
-        if out:
-            files.append(out)
-    if chosen["molecular"]:
-        notes.append(f"molecular: {len(chosen['molecular'])} list(s), trimmed to {lo - margin:g}-{hi + margin:g} A")
-    notes.extend(coverage_warnings(chosen["atomic"], index, lo, hi))
-    return files, notes
+    """(absolute files for bsyn, report lines) for ``linelist_files: "auto"``; see :func:`plan_linelists`."""
+    files, report = plan_linelists(linelist_dir, lo, hi, cache_dir=cache_dir, molecules=molecules,
+                                   hydrogen=hydrogen, margin=margin)
+    return files, format_report(report)
 
 
 def is_auto(value: Any) -> bool:
@@ -342,6 +506,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--range", nargs=2, type=float, metavar=("LAM_MIN", "LAM_MAX"),
                     help="Show what linelist_files: \"auto\" would select for this window")
     ap.add_argument("--molecules", action="store_true", help="With --range: include molecular lists")
+    ap.add_argument("--no-hydrogen", action="store_true", help="With --range: leave out DATA/Hlinedata")
     args = ap.parse_args(argv)
 
     cache = cache_dir_for(args.directory, os.path.join(repo, "runs", ".linelist_cache"))
@@ -357,16 +522,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"{os.path.relpath(path, args.directory):58s} {info['kind']:9s} {info['n_lines']:9d}  {cov}")
     if args.range:
         lo, hi = args.range
-        chosen = select_auto(index, lo - DEFAULT_MARGIN, hi + DEFAULT_MARGIN, molecules=args.molecules)
-        print(f"\n\"auto\" for {lo:g}-{hi:g} A would use:")
-        for p in chosen["atomic"]:
-            print("  ", os.path.relpath(p, args.directory))
-        if not any(index[p].get("hydrogen") for p in chosen["atomic"]):
-            print("   DATA/Hlinedata  (hydrogen lines, added by default; \"hydrogen\": false to leave out)")
-        for p in chosen["molecular"]:
-            print("  ", os.path.relpath(p, args.directory), " (trimmed to the window)")
-        for msg in coverage_warnings(chosen["atomic"], index, lo, hi):
-            print("WARNING:", msg)
+        _files, report = plan_linelists(
+            args.directory, lo, hi, cache_dir=cache, molecules=args.molecules,
+            hydrogen=None if args.no_hydrogen else os.path.join(repo, "DATA", "Hlinedata"))
+        print()
+        print("\n".join(format_report(report, collapse_unused_molecules=not args.molecules)))
     return 0
 
 

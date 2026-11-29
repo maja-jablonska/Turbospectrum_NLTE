@@ -138,26 +138,55 @@ Conventions that keep configs consistent:
 | `hydrogen` | `true` | with `"auto"`: add `DATA/Hlinedata` (or the path given here), the only source of H I lines |
 | `linelist_margin` | `25` | with `"auto"`: Å added on both sides of the window when selecting and trimming |
 
-With `"auto"` the pipeline:
+**What happens, step by step.** With `"auto"` the pipeline:
 1. scans `linelist_path` once and caches the result in `linelist_path/.cache/`, or under `run_root/tmp/linelists` if
-   that folder is read-only. Folders named `obsolete*` or `convert*` are skipped;
-2. takes every atomic list that covers `grid.synthesis.lam_min - margin` to `lam_max + margin`. It stops with an
-   error if two of them cover the same wavelengths (for example an old and a new release side by side), because
-   bsyn would count those lines twice;
-3. adds `DATA/Hlinedata`. None of the downloadable atomic lists contains hydrogen, so without it the spectra have no
-   Balmer or Paschen lines;
-4. with `molecules`, extracts each molecular list cut to the window into the cache. They ship zipped, which bsyn
-   cannot read; they are 2.6 GB unpacked, and bsyn reads every line of every list for each star.
+   that folder is read-only. Folders named `obsolete*` or `convert*` are not scanned;
+2. takes every atomic list with lines between `grid.synthesis.lam_min - margin` and `lam_max + margin`. The margin
+   matters: a strong line just outside the window still puts its wing inside. It stops with an error if two atomic
+   lists cover the same wavelengths (for example an old and a new release side by side), because bsyn would count
+   those lines twice;
+3. adds `DATA/Hlinedata`. None of the downloadable atomic lists contains hydrogen, and bsyn computes H I lines
+   (Balmer, Paschen, ... with Stark broadening) only from a line list that has them, so without it they are missing;
+4. with `molecules`, writes a copy of each molecular list cut to the same window into the cache and hands bsyn the
+   copy. They ship zipped, which bsyn cannot read; they are 2.6 GB unpacked, and bsyn reads every line of every list
+   for each star;
+5. replaces `"auto"` in the run's materialized config by the absolute paths of those files, so the run's config hash
+   and provenance (`linelist_manifest.json` in each shard, with a SHA-256 per file) refer to the actual files.
 
-The resolved files are written into the run's materialized config and provenance, so a run always records
-exactly which lists it used. With an explicit list the pipeline still checks it and warns when part of the window
-has no atomic lines (naming the file that would cover it) or when there are no hydrogen lines.
+With an explicit list nothing is added or removed: bsyn reads exactly the files you list.
 
-See what a directory holds, and what `"auto"` would pick:
+**What the pipeline tells you.** Every synthesis run (with `"auto"` or an explicit list) prints a table of *every*
+line list in `linelist_path`, whether bsyn reads it, and why, and saves it as `run_root/linelists_used.txt` and
+`run_root/linelists_used.json`. For the quickstart window:
+
+```text
+Line lists for 8500-8570 A, from linelist_files = "auto"
+  folder: .../input_files/linelists
+  files are chosen on 8475-8595 A (the window +/- 25 A margin for line wings)
+  used  kind       lines in 8500-8570  file                                              covers [A]            why
+  YES   atomic                  1,126  nlte_only_ges_linelist_4sep2026.txt               4750-6850, 8500-8950  atomic lines in the window
+  YES   atomic                      0  vald_8000_8500_and_8950_9800_nlte_4sep_2026.txt   8000-8500, 8950-9800  none in the window, 1,593 in the margin (wings of lines just outside)
+  YES   hydrogen                    2  DATA/Hlinedata                                    921-75004             H I lines (Balmer, Paschen, ...); no atomic list has them
+  no    atomic                      0  vald_3700_4750_nlte_4sep2026.txt                  3700-4750             no lines in the window
+  no    atomic                      0  vald_6850_8000_nlte_4sep2026.txt                  6850-8000             no lines in the window
+  no    molecular             282,264  27 lists in molecules-420-920nm                                         molecules are off ("molecules": true adds them); 21 of them have lines in the window
+  folders not scanned: convert_lte_to_nlte, obsolete_linelists
+  -> bsyn reads 3 files (1,128 lines in the window)
+```
+
+Read it as: `YES` rows are what bsyn reads; `no` rows say why a file is left out. Lines are counted inside the
+window itself, so a list used only for the margin shows 0 there and says so. With an explicit list the same table
+marks files you did not list that have lines in the window, and `WARNING` lines follow the table when part of the
+window has no atomic lines (naming the file that covers it) or when no listed file has hydrogen. The `.json` file
+holds the same information per file (`used`, `reason`, `lines_in_window`, `bsyn_reads`: the path bsyn opens, which
+for molecules is the trimmed copy).
+
+Before a run, see what a directory holds and what a window would get:
 
 ```bash
-python3 scripts/linelists.py                       # coverage of every list
-python3 scripts/linelists.py --range 8480 8580     # the selection for a window (add --molecules)
+python3 scripts/linelists.py                                  # coverage of every list
+python3 scripts/linelists.py --range 8480 8580                # the table above for any window
+python3 scripts/linelists.py --range 8480 8580 --molecules    # ... with molecules, one row per list
 ```
 
 `"auto"` is expanded by `pipeline_from_config.py` and by `spectrum_api.synthesize_spectrum`, where it is also the

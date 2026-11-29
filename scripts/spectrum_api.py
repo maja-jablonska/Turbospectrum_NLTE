@@ -205,8 +205,8 @@ def synthesize_spectrum(
             hydrogen=os.path.join(project_root, "DATA", "Hlinedata"),
         )
         for note in _notes:
-            if note.startswith("no "):
-                warnings.warn(note)
+            if "WARNING:" in note:
+                warnings.warn(note.split("WARNING:", 1)[1].strip())
     linelist_files = list(linelist_files)
 
     if work_dir is None:

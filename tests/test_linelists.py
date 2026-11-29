@@ -92,7 +92,7 @@ def test_resolve_auto(lldir, tmp_path):
     files, notes = ll.resolve_auto(str(lldir), 7650, 7750, molecules=True, cache_dir=str(tmp_path / "c"))
     assert files[0] == str(lldir / "vald_6850_8000.txt")
     assert len(files) == 3 and all(os.path.isfile(f) for f in files)
-    assert any("trimmed to 7625-7775" in n for n in notes)
+    assert any("bsyn reads a copy cut to 7625-7775 A" in n for n in notes)
     with pytest.raises(FileNotFoundError):
         ll.resolve_auto(str(lldir), 12000, 12100, cache_dir=str(tmp_path / "c"))
     assert ll.is_auto("auto") and ll.is_auto(["AUTO"]) and not ll.is_auto(["a.txt"])
@@ -141,3 +141,47 @@ def test_bare_auto_is_rejected_by_the_engine():
 
     with pytest.raises(FileNotFoundError, match="pipeline_from_config"):
         resolve_linelist_paths("/tmp", ["auto"])
+
+
+def test_report_explains_every_file(lldir, tmp_path):
+    _hlinedata(tmp_path)
+    h = str(tmp_path / "DATA" / "Hlinedata")
+    files, rep = ll.plan_linelists(str(lldir), 6540, 6600, cache_dir=str(tmp_path / "c"), hydrogen=h)
+    by = {r["file"]: r for r in rep["files"]}
+    assert by["ges_4750_6850_and_8500_8950.txt"]["used"]
+    assert by["ges_4750_6850_and_8500_8950.txt"]["lines_in_window"] == 30      # 6540, 6542, ..., 6598
+    assert by["vald_3700_4750.txt"] == {**by["vald_3700_4750.txt"], "used": False, "reason": "no lines in the window"}
+    assert by["molecules/12CH.bsyn.zip"]["reason"].startswith("molecules are off")
+    hrow = [r for r in rep["files"] if r["kind"] == "hydrogen"][0]
+    assert hrow["used"] and hrow["lines_in_window"] == 1 and hrow["path"] == h
+    assert rep["bsyn_reads"] == files and rep["warnings"] == []
+    assert rep["skipped_folders"] == ["obsolete_linelists "]
+    text = "\n".join(ll.format_report(rep))
+    assert "YES   hydrogen" in text and "bsyn reads 2 files" in text and "folders not scanned" in text
+
+    # hydrogen deliberately off: not used, and no warning about it
+    _, rep = ll.plan_linelists(str(lldir), 6540, 6600, cache_dir=str(tmp_path / "c"), hydrogen=False)
+    assert not any(r["kind"] == "hydrogen" for r in rep["files"]) and rep["warnings"] == []
+
+    # explicit list: listed files are used as given; a file that covers the window but is missing is flagged
+    _, rep = ll.plan_linelists(str(lldir), 6800, 6900, cache_dir=str(tmp_path / "c"),
+                               explicit=[str(lldir / "ges_4750_6850_and_8500_8950.txt")])
+    by = {r["file"]: r for r in rep["files"]}
+    assert by["ges_4750_6850_and_8500_8950.txt"]["reason"] == "listed in linelist_files"
+    assert by["vald_6850_8000.txt"]["reason"] == "not in linelist_files; has lines in the window"
+    assert any("6850-6900" in w for w in rep["warnings"]) and any("hydrogen" in w for w in rep["warnings"])
+
+
+def test_pipeline_saves_the_report(lldir, tmp_path, capsys):
+    from scripts import pipeline_from_config as pfc
+
+    _hlinedata(tmp_path)
+    ts = {"project_root": str(tmp_path), "paths": {"linelist_path": str(lldir), "linelist_files": "auto"}}
+    rep = pfc._resolve_linelists(ts, {"grid": {"synthesis": {"lam_min": 6540.0, "lam_max": 6600.0}}},
+                                 cache_fallback=str(tmp_path / "fb"), report_dir=str(tmp_path / "run"))
+    out = capsys.readouterr().out
+    assert "Line lists for 6540-6600 A" in out and "YES   hydrogen" in out
+    saved = (tmp_path / "run" / "linelists_used.txt").read_text()
+    assert saved.splitlines()[0] == "Line lists for 6540-6600 A, from linelist_files = \"auto\""
+    import json
+    assert json.loads((tmp_path / "run" / "linelists_used.json").read_text())["bsyn_reads"] == rep["bsyn_reads"]

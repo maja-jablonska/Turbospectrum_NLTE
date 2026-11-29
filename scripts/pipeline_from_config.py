@@ -266,15 +266,25 @@ def _shared_mu_points(grid_zarr: Optional[str]) -> Optional[list[float]]:
     return unique_mu
 
 
-def _resolve_linelists(ts_cfg: Dict[str, Any], pipeline_cfg: Mapping[str, Any], cache_fallback: str) -> None:
-    """Expand ``paths.linelist_files: "auto"`` and warn about uncovered wavelengths, in place.
+def _resolve_linelists(
+    ts_cfg: Dict[str, Any],
+    pipeline_cfg: Mapping[str, Any],
+    cache_fallback: str,
+    report_dir: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Decide the line lists for this run, print why, and save the decision; edits ts_cfg in place.
 
-    The concrete file list is written into the materialized config, so the run
-    records exactly which line lists it used.
+    ``paths.linelist_files: "auto"`` is replaced by the concrete files, so the
+    materialized config records exactly what bsyn reads. Explicit lists are kept
+    as written. Either way the pipeline prints a table of every line list in
+    ``linelist_path`` (used or not, and why) with warnings for uncovered
+    wavelengths and missing hydrogen, and writes it to
+    ``report_dir/linelists_used.{txt,json}``. Returns the report (None when the
+    window or folder is unknown and nothing can be checked).
     """
     paths = ts_cfg.get("paths")
     if not isinstance(paths, dict):
-        return
+        return None
     molecules = paths.pop("molecules", False)
     margin = paths.pop("linelist_margin", None)
     hydrogen = paths.pop("hydrogen", True)
@@ -288,51 +298,65 @@ def _resolve_linelists(ts_cfg: Dict[str, Any], pipeline_cfg: Mapping[str, Any], 
     params = ts_cfg.get("synthesis_parameters") or {}
     lo = synth.get("lam_min", params.get("lambda_min"))
     hi = synth.get("lam_max", params.get("lambda_max"))
+    project_root = str(ts_cfg.get("project_root") or REPO_ROOT)
     base = str(paths.get("linelist_path") or "input_files/linelists")
     if not os.path.isabs(base):
-        base = os.path.join(str(ts_cfg.get("project_root") or REPO_ROOT), base)
+        base = os.path.join(project_root, base)
     base = os.path.abspath(base)
     files = paths.get("linelist_files")
+    auto = ll.is_auto(files)
 
-    if ll.is_auto(files):
-        if lo is None or hi is None:
+    if not auto:
+        if molecules:
+            raise ValueError('paths.molecules only applies with linelist_files: "auto"; list molecular files explicitly otherwise')
+        if hydrogen is not True and hydrogen is not None:
+            raise ValueError('paths.hydrogen only applies with linelist_files: "auto"; list DATA/Hlinedata explicitly otherwise')
+    if lo is None or hi is None:
+        if auto:
             raise ValueError('linelist_files: "auto" needs grid.synthesis.lam_min and lam_max')
-        cache = ll.cache_dir_for(base, cache_fallback)
-        kwargs = {} if margin is None else {"margin": float(margin)}
-        h_list = None
-        if hydrogen:
-            h_list = hydrogen if isinstance(hydrogen, str) else os.path.join(
-                str(ts_cfg.get("project_root") or REPO_ROOT), "DATA", "Hlinedata")
-        resolved, notes = ll.resolve_auto(base, float(lo), float(hi), molecules=molecules, cache_dir=cache,
-                                          hydrogen=h_list, **kwargs)
+        return None
+
+    # auto: the hydrogen list to add, or False when the user turned it off (no warning then).
+    # explicit: None, i.e. never add hydrogen but warn when no listed file has it.
+    h_list: Any = None
+    if auto:
+        h_list = (hydrogen if isinstance(hydrogen, str) else os.path.join(project_root, "DATA", "Hlinedata")) \
+            if hydrogen else False
+    kwargs = {} if margin is None else {"margin": float(margin)}
+    cache = ll.cache_dir_for(base, cache_fallback)
+    if auto:
+        resolved, report = ll.plan_linelists(base, float(lo), float(hi), cache_dir=cache, molecules=molecules,
+                                             hydrogen=h_list, **kwargs)
         paths["linelist_path"] = base
         paths["linelist_files"] = resolved
-        print(f"[pipeline] line lists for {float(lo):g}-{float(hi):g} A (auto):")
-        for note in notes:
-            prefix = "WARNING: " if note.startswith("no ") or "requested but" in note else "  "
-            print(f"[pipeline] {prefix}{note}", file=sys.stderr if prefix.startswith("W") else sys.stdout)
-        return
+    else:
+        if not files:
+            return None
+        try:
+            from run_turbospectrum import resolve_linelist_paths
+            explicit = resolve_linelist_paths(base, list(files) if not isinstance(files, str) else [files])
+        except (OSError, ValueError):
+            return None  # missing files are reported by the synthesis preflight
+        _, report = ll.plan_linelists(base, float(lo), float(hi), cache_dir=cache, explicit=explicit, **kwargs)
 
-    if molecules:
-        raise ValueError('paths.molecules only applies with linelist_files: "auto"; list molecular files explicitly otherwise')
-    if hydrogen is not True and hydrogen is not None:
-        raise ValueError('paths.hydrogen only applies with linelist_files: "auto"; list DATA/Hlinedata explicitly otherwise')
-    if lo is None or hi is None or not files or not os.path.isdir(base):
-        return
-    try:
-        from run_turbospectrum import resolve_linelist_paths
-        selected = resolve_linelist_paths(base, list(files) if not isinstance(files, str) else [files])
-        index = ll.scan_directory(base, os.path.join(ll.cache_dir_for(base, cache_fallback), "index.json"))
-    except (OSError, ValueError):
-        return  # missing files are reported by the synthesis preflight
-    index.update({p: ll.scan_file(p) for p in selected if p not in index and os.path.isfile(p)
-                  and not p.endswith(".zip")})
-    h_msg = ll.hydrogen_warning(selected, index)
-    if h_msg:
-        print(f"[pipeline] WARNING: {h_msg}.", file=sys.stderr)
-    for msg in ll.coverage_warnings(selected, index, float(lo), float(hi)):
-        print(f"[pipeline] WARNING: {msg}. Lines there are missing from the spectra; "
-              'add the file or use "linelist_files": "auto".', file=sys.stderr)
+    text = ll.format_report(report)
+    sys.stdout.flush()
+    for line in text:  # flushed line by line so warnings (stderr) stay next to the table in a combined log
+        print(f"[pipeline] {line}", file=sys.stderr if "WARNING" in line else sys.stdout, flush=True)
+    if report_dir:
+        try:
+            os.makedirs(report_dir, exist_ok=True)
+            for name, payload in (("linelists_used.txt", "\n".join(text) + "\n"),
+                                  ("linelists_used.json", json.dumps(report, indent=1, default=str) + "\n")):
+                target = os.path.join(report_dir, name)
+                tmp = f"{target}.tmp-{os.getpid()}"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                os.replace(tmp, target)
+            print(f"[pipeline]   (saved to {os.path.join(report_dir, 'linelists_used.txt')} and .json)")
+        except OSError as exc:
+            print(f"[pipeline] could not save the line-list report: {exc}", file=sys.stderr)
+    return report
 
 
 def _write_temp_turbospectrum_config(
@@ -412,6 +436,7 @@ def _write_temp_turbospectrum_config(
     _resolve_linelists(
         ts_cfg, pipeline_cfg,
         cache_fallback=os.path.join(run_root or os.path.join(config_dir, ".pipeline_tmp"), "tmp", "linelists"),
+        report_dir=run_root or None,
     )
 
     # Place the temp config next to scratch if provided (good for HPC), else in config dir.
