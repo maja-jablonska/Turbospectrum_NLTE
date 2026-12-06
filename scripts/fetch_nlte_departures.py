@@ -38,7 +38,8 @@ script prints both snippets with the paths filled in)::
     "turbospectrum": {"overrides": {"nlte": {"enabled": true,
         "nlte_info_file": "input_files/nlte_data/species_maps/SPECIES_LTE_NLTE_Mg.dat"}}}
 
-One element is treated in NLTE per run (the ASCII workflow overrides one species).
+For several elements in NLTE in one run, list one nlte_ascii_departures entry per element
+(README, NLTE Quickstart); an entry's model_atom can point at the atom this script downloads.
 
 A rerun skips models whose file already exists, so an interrupted fetch can simply be
 restarted (the stream restarts from the beginning of the grid).
@@ -125,6 +126,40 @@ def select_models(
         if geoms is not None and e.id_model[:1].lower() not in geoms:
             continue
         out.append(e)
+    return sorted(out, key=lambda e: e.pointer)
+
+
+def read_records_file(path: str) -> List[Tuple[str, Optional[float]]]:
+    """Parse a --records file: one ``<model id> [A(X)]`` per line; ``#`` starts a comment.
+
+    Without an abundance every abundance of that model is kept."""
+    records: List[Tuple[str, Optional[float]]] = []
+    with open(path) as fh:
+        for line in fh:
+            parts = line.split("#", 1)[0].split()
+            if not parts:
+                continue
+            if len(parts) > 2:
+                raise ValueError(f"{path}: expected '<model id> [A(X)]', got {line.strip()!r}")
+            records.append((parts[0].strip("'"), float(parts[1]) if len(parts) == 2 else None))
+    return records
+
+
+def filter_records(
+    entries: Sequence[ModelListEntry], records: Sequence[Tuple[str, Optional[float]]]
+) -> List[ModelListEntry]:
+    """Keep the entries named in ``records`` (all abundances of a model listed without one).
+
+    Raises ValueError for a listed model or (model, abundance) the index does not have, so a typo
+    cannot silently shrink the selection."""
+    whole = {m for m, a in records if a is None}
+    pairs = {(m, round(a, 3)) for m, a in records if a is not None}
+    out = [e for e in entries if e.id_model in whole or (e.id_model, round(e.abundance, 3)) in pairs]
+    found_models = {e.id_model for e in out}
+    found_pairs = {(e.id_model, round(e.abundance, 3)) for e in out}
+    missing = sorted(whole - found_models) + [f"{m} A={a:+.3f}" for m, a in sorted(pairs - found_pairs)]
+    if missing:
+        raise ValueError(f"{len(missing)} record(s) not in the aux index, e.g. {missing[:3]}")
     return sorted(out, key=lambda e: e.pointer)
 
 
@@ -418,6 +453,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="Fetch departures only: no model atom download, no species map")
     ap.add_argument("--overwrite", action="store_true", help="Rewrite files that already exist")
     ap.add_argument("--dry-run", action="store_true", help="List the selection and stream size, write nothing")
+    ap.add_argument("--records", help="File of '<model id> [A(X)]' lines: keep only these models (and abundances); "
+                                      "applied after the box options")
     # Let "--feh -1.5:0.5" work: argparse would otherwise read "-1.5:0.5" as an option.
     raw = list(sys.argv[1:] if argv is None else argv)
     for i in range(len(raw) - 1):
@@ -449,6 +486,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         turb=args.turb.split(",") if args.turb else None,
         geometry=args.geometry.split(",") if args.geometry else None,
     )
+    if args.records:
+        selected = filter_records(selected, read_records_file(args.records))
     if not selected:
         print("No models in the aux index match the selection.", file=sys.stderr)
         return 1

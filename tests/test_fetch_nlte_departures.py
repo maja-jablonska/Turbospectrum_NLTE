@@ -91,6 +91,29 @@ def test_box_selection_and_early_stop(tmp_path):
     assert fetch.extract(str(truncated), entries[:2], str(out), log=lambda *a: None) == 0
 
 
+def test_records_file_selects_models_and_abundances(tmp_path):
+    grid, aux = _write_grid(tmp_path)
+    entries = parse_nlte_model_list(str(aux))
+    rec = tmp_path / "records.txt"
+    rec.write_text(
+        "# pilot records\n"
+        f"'{MODELS[1][0]}' 7.5\n"          # one (model, abundance) pair
+        f"{MODELS[2][0]}   # whole model\n"
+    )
+    chosen = fetch.filter_records(entries, fetch.read_records_file(str(rec)))
+    assert [e.id_model for e in chosen] == [MODELS[1][0], MODELS[2][0]]
+
+    rec.write_text(f"{MODELS[1][0]} 7.6\n")  # abundance the index does not have
+    with pytest.raises(ValueError, match="not in the aux index"):
+        fetch.filter_records(entries, fetch.read_records_file(str(rec)))
+
+    rec.write_text(f"{MODELS[3][0]}\n")
+    out = tmp_path / "out"
+    assert fetch.main(["Fe", "--grid", str(grid), "--aux", str(aux), "--records", str(rec),
+                       "--out", str(out), "--no-atom"]) == 0
+    assert [n.split("_", 1)[1] for n in os.listdir(out)] == [fetch.output_name(entries[3]).split("_", 1)[1]]
+
+
 def test_wrong_pointer_is_rejected(tmp_path):
     grid, aux = _write_grid(tmp_path)
     entries = parse_nlte_model_list(str(aux))
