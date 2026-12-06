@@ -18,7 +18,14 @@ NLTE_ASCII_CONTROL_KEYS = (
     "nlte_ascii_abundance_scale",
     "nlte_ascii_solar_abundance",
     "nlte_ascii_match",
+    "nlte_ascii_model_atom",
+    "nlte_ascii_abundance_tolerance",
 )
+
+# Several NLTE species per run are stored in the same per-row columns, their
+# values joined with this separator in config order (one species: no separator,
+# so single-species grids keep their old schema).
+NLTE_ASCII_SPECIES_SEP = ";"
 
 _ELEMENT_SYMBOLS = (
     "",
@@ -313,6 +320,41 @@ def read_departure_file_abundance(path: str) -> float:
     raise ValueError(f"Could not read abundance header from departure file: {resolved}")
 
 
+def relabel_departure_abundance(path: str, abundance: float, *, output_root: str) -> str:
+    """Return a copy of a departure file whose abundance line reads ``abundance``.
+
+    bsyn stops ("Change abundance in script!") unless the departure file's
+    abundance matches the star's to 1e-4 dex. When a selector's
+    ``abundance_tolerance`` accepts a file computed at a slightly different
+    abundance (e.g. the Fe grid on 7.50 + [Fe/H] while bsyn's solar A(Fe) is
+    7.51), the departure coefficients are kept and only that line is changed,
+    in a cached copy; the source file is never modified. A file that already
+    matches is returned unchanged.
+    """
+    resolved = _as_abspath(path)
+    with open(resolved, "r", encoding="utf-8", errors="replace") as handle:
+        lines = handle.read().splitlines(keepends=True)
+    for idx, raw in enumerate(lines):
+        stripped = raw.strip()
+        if stripped and not stripped.startswith(("#", "!")):
+            break
+    else:
+        raise ValueError(f"Could not read abundance header from departure file: {resolved}")
+    if abs(float(stripped.split()[0]) - float(abundance)) <= 1e-6:
+        return resolved
+    value = f"{float(abundance):.4f}"
+    digest = hashlib.sha256(f"{resolved}|{value}".encode("utf-8")).hexdigest()[:16]
+    target = os.path.join(_as_abspath(output_root), "nlte_abundance_relabelled", digest, os.path.basename(resolved))
+    if not os.path.isfile(target):
+        lines[idx] = f"{value}\n"
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        tmp = f"{target}.tmp-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.writelines(lines)
+        os.replace(tmp, target)
+    return target
+
+
 def _find_row_value(row_values: Mapping[str, Any], requested_key: str) -> Any:
     if requested_key in row_values:
         return row_values[requested_key]
@@ -350,6 +392,13 @@ class NlteAsciiSelector:
     abundance_scale: str
     solar_abundance: float | None
     match: str
+    # Optional model atom file for this species. Empty: the species map
+    # (nlte_info_file) must already list the species and its atom.
+    model_atom: str = ""
+    # None: the star takes the departure file's abundance (the original
+    # behaviour). A value (dex): files within it of the star's abundance are a
+    # match and the star keeps its own abundance; anything further is an error.
+    abundance_tolerance: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -377,6 +426,8 @@ def normalize_nlte_ascii_selector(
     abundance_scale: Any = None,
     solar_abundance: Any = None,
     match: Any = None,
+    model_atom: Any = None,
+    abundance_tolerance: Any = None,
     base_dir: Any = None,
 ) -> NlteAsciiSelector | None:
     raw_directory = str(directory if directory is not None else "").strip()
@@ -386,6 +437,19 @@ def normalize_nlte_ascii_selector(
     directory_path = _resolve_dir(raw_directory, base_dir)
     if not os.path.isdir(directory_path):
         raise FileNotFoundError(f"NLTE ASCII departure directory not found: {directory_path}")
+    if NLTE_ASCII_SPECIES_SEP in directory_path:
+        raise ValueError(
+            f"NLTE ASCII departure directory must not contain {NLTE_ASCII_SPECIES_SEP!r}: {directory_path}"
+        )
+
+    model_atom_path = ""
+    raw_atom = str(model_atom if model_atom is not None else "").strip()
+    if raw_atom:
+        model_atom_path = _resolve_dir(raw_atom, base_dir)
+        if not os.path.isfile(model_atom_path):
+            raise FileNotFoundError(f"NLTE model atom not found: {model_atom_path}")
+        if NLTE_ASCII_SPECIES_SEP in model_atom_path:
+            raise ValueError(f"NLTE model atom path must not contain {NLTE_ASCII_SPECIES_SEP!r}: {model_atom_path}")
 
     species_symbol = _canonical_species_symbol(species)
     abundance_column_text = str(abundance_column if abundance_column is not None else "").strip() or "auto"
@@ -398,6 +462,12 @@ def normalize_nlte_ascii_selector(
     match_text = str(match if match is not None else "nearest").strip().lower() or "nearest"
     if match_text not in {"nearest", "exact"}:
         raise ValueError(f"nlte_ascii match must be 'nearest' or 'exact', got {match!r}")
+
+    tolerance_value: float | None = None
+    if abundance_tolerance not in (None, "", "none"):
+        tolerance_value = _coerce_float(abundance_tolerance, label="nlte_ascii abundance_tolerance")
+        if not (tolerance_value >= 0.0):
+            raise ValueError(f"nlte_ascii abundance_tolerance must be >= 0, got {abundance_tolerance!r}")
 
     solar_value: float | None
     if solar_abundance in (None, "", "auto"):
@@ -420,15 +490,75 @@ def normalize_nlte_ascii_selector(
         abundance_scale=abundance_scale_text,
         solar_abundance=solar_value,
         match=match_text,
+        model_atom=model_atom_path,
+        abundance_tolerance=tolerance_value,
     )
+
+
+def normalize_nlte_ascii_selectors(cfg: Any, *, base_dir: Any = None) -> list[NlteAsciiSelector]:
+    """Selectors for an ``nlte_ascii_departures`` config value.
+
+    ``cfg`` is one mapping (one NLTE species, the original form) or a list of
+    mappings, one per species, each with the keys of the single form
+    (``directory``, ``species``, ``abundance_column``, ``abundance_scale``,
+    ``solar_abundance``, ``match``, optional ``model_atom``). Entries without a
+    directory are skipped; a species listed twice is an error.
+    """
+    if cfg is None:
+        return []
+    items = [cfg] if isinstance(cfg, Mapping) else list(cfg)
+    selectors: list[NlteAsciiSelector] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            raise ValueError(f"nlte_ascii_departures entries must be mappings, got {item!r}")
+        selector = normalize_nlte_ascii_selector(
+            directory=item.get("directory"),
+            species=item.get("species"),
+            abundance_column=item.get("abundance_column"),
+            abundance_scale=item.get("abundance_scale"),
+            solar_abundance=item.get("solar_abundance"),
+            match=item.get("match"),
+            model_atom=item.get("model_atom"),
+            abundance_tolerance=item.get("abundance_tolerance"),
+            base_dir=base_dir,
+        )
+        if selector is not None:
+            selectors.append(selector)
+    species = [s.species for s in selectors]
+    duplicates = sorted({sp for sp in species if species.count(sp) > 1})
+    if duplicates:
+        raise ValueError(f"nlte_ascii_departures lists species more than once: {', '.join(duplicates)}")
+    return selectors
 
 
 def build_nlte_ascii_selector_columns(
     row_count: int,
-    selector: NlteAsciiSelector | None,
+    selector: NlteAsciiSelector | Sequence[NlteAsciiSelector] | None,
 ) -> Dict[str, np.ndarray]:
     if selector is None:
         return {}
+    if not isinstance(selector, NlteAsciiSelector):
+        selectors = list(selector)
+        if not selectors:
+            return {}
+        if len(selectors) == 1:
+            return build_nlte_ascii_selector_columns(row_count, selectors[0])
+        join = NLTE_ASCII_SPECIES_SEP.join
+        values = {
+            "nlte_ascii_departure_dir": join(s.directory for s in selectors),
+            "nlte_ascii_departure_species": join(s.species for s in selectors),
+            "nlte_ascii_abundance_column": join(s.abundance_column for s in selectors),
+            "nlte_ascii_abundance_scale": join(s.abundance_scale for s in selectors),
+            "nlte_ascii_match": join(s.match for s in selectors),
+            "nlte_ascii_solar_abundance": join(
+                "auto" if s.solar_abundance is None else repr(float(s.solar_abundance)) for s in selectors
+            ),
+            "nlte_ascii_model_atom": join(s.model_atom for s in selectors),
+            "nlte_ascii_abundance_tolerance": join(
+                "none" if s.abundance_tolerance is None else repr(float(s.abundance_tolerance)) for s in selectors
+            ),
+        }
+        return {name: np.full(row_count, value, dtype=object) for name, value in values.items()}
 
     columns: Dict[str, np.ndarray] = {
         "nlte_ascii_departure_dir": np.full(row_count, selector.directory, dtype=object),
@@ -443,18 +573,68 @@ def build_nlte_ascii_selector_columns(
             selector.solar_abundance,
             dtype=np.float64,
         )
+    if selector.model_atom:
+        columns["nlte_ascii_model_atom"] = np.full(row_count, selector.model_atom, dtype=object)
+    if selector.abundance_tolerance is not None:
+        columns["nlte_ascii_abundance_tolerance"] = np.full(row_count, selector.abundance_tolerance, dtype=np.float64)
     return columns
 
 
-def selector_from_row(row_values: Mapping[str, Any]) -> NlteAsciiSelector | None:
-    return normalize_nlte_ascii_selector(
-        directory=row_values.get("nlte_ascii_departure_dir"),
-        species=row_values.get("nlte_ascii_departure_species"),
-        abundance_column=row_values.get("nlte_ascii_abundance_column"),
-        abundance_scale=row_values.get("nlte_ascii_abundance_scale"),
-        solar_abundance=row_values.get("nlte_ascii_solar_abundance"),
-        match=row_values.get("nlte_ascii_match"),
+def _row_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        value = value.decode("utf-8")
+    if isinstance(value, float) and value != value:  # NaN from a missing float column
+        return ""
+    return str(value).strip()
+
+
+def selectors_from_row(row_values: Mapping[str, Any]) -> list[NlteAsciiSelector]:
+    """Every NLTE species selector stored in a row (see NLTE_ASCII_SPECIES_SEP)."""
+    directories = _row_text(row_values.get("nlte_ascii_departure_dir"))
+    if not directories:
+        return []
+    parts = {key: _row_text(row_values.get(key)).split(NLTE_ASCII_SPECIES_SEP) for key in NLTE_ASCII_CONTROL_KEYS}
+    count = len(parts["nlte_ascii_departure_dir"])
+
+    def part(key: str, index: int) -> Any:
+        values = parts[key]
+        if count == 1:
+            # Single species: hand the original value through (floats stay floats).
+            return row_values.get(key)
+        if values == [""]:
+            return None
+        if len(values) != count:
+            raise ValueError(
+                f"row column {key} has {len(values)} {NLTE_ASCII_SPECIES_SEP!r}-separated values, "
+                f"nlte_ascii_departure_dir has {count}"
+            )
+        return values[index] or None
+
+    return normalize_nlte_ascii_selectors(
+        [
+            {
+                "directory": part("nlte_ascii_departure_dir", i),
+                "species": part("nlte_ascii_departure_species", i),
+                "abundance_column": part("nlte_ascii_abundance_column", i),
+                "abundance_scale": part("nlte_ascii_abundance_scale", i),
+                "solar_abundance": part("nlte_ascii_solar_abundance", i),
+                "match": part("nlte_ascii_match", i),
+                "model_atom": part("nlte_ascii_model_atom", i),
+                "abundance_tolerance": part("nlte_ascii_abundance_tolerance", i),
+            }
+            for i in range(count)
+        ]
     )
+
+
+def selector_from_row(row_values: Mapping[str, Any]) -> NlteAsciiSelector | None:
+    """The row's selector when it names one NLTE species (None for none)."""
+    selectors = selectors_from_row(row_values)
+    if len(selectors) > 1:
+        raise ValueError("row lists several NLTE species; use selectors_from_row")
+    return selectors[0] if selectors else None
 
 
 def resolve_absolute_abundance(
@@ -650,8 +830,7 @@ def _target_departure_cache_name(source_path: str, *, atomic_number: int) -> str
 def _materialized_nlte_info_is_complete(
     info_path: str,
     *,
-    target_atomic_number: int,
-    expected_target_departure_name: str,
+    expected_departure_names: Mapping[int, str],
 ) -> bool:
     try:
         model_path, departure_path, entries = parse_nlte_info_file(info_path)
@@ -661,30 +840,28 @@ def _materialized_nlte_info_is_complete(
     if not model_path or not os.path.isdir(model_path):
         return False
 
-    found_target_species = False
+    found: set[int] = set()
     for entry in entries:
         model_atom_name = str(entry.model_atom_file).strip()
         departure_name = str(entry.departure_file).strip()
-        if entry.atomic_number == target_atomic_number:
-            found_target_species = True
-            if departure_name != expected_target_departure_name:
+        is_target = entry.atomic_number in expected_departure_names
+        if is_target:
+            found.add(entry.atomic_number)
+            if departure_name != expected_departure_names[entry.atomic_number]:
                 return False
             if model_atom_name and not os.path.isfile(os.path.join(model_path, model_atom_name)):
                 return False
 
         requires_materialized_departure = (
             bool(departure_name)
-            and (
-                entry.atomic_number == target_atomic_number
-                or str(entry.nlte_flag).strip().lower().startswith("nlte")
-            )
+            and (is_target or str(entry.nlte_flag).strip().lower().startswith("nlte"))
         )
         if requires_materialized_departure:
             staged_path = os.path.join(departure_path, departure_name)
             if not os.path.isfile(staged_path):
                 return False
 
-    return found_target_species
+    return found == set(expected_departure_names)
 
 
 def materialize_nlte_info_with_departure_override(
@@ -694,22 +871,62 @@ def materialize_nlte_info_with_departure_override(
     departure_file_path: str,
     output_root: str,
 ) -> str:
-    resolved_base = _as_abspath(base_info_path)
-    resolved_departure = _as_abspath(departure_file_path)
-    target_atomic_number = PERIODIC_TABLE[_normalize_key(selector.species)]
-    target_departure_name = _target_departure_cache_name(
-        resolved_departure,
-        atomic_number=target_atomic_number,
+    """One-species form of :func:`materialize_nlte_info_with_departure_overrides`."""
+    return materialize_nlte_info_with_departure_overrides(
+        base_info_path=base_info_path,
+        overrides=[(selector, departure_file_path)],
+        output_root=output_root,
     )
-    digest = hashlib.sha256(
-        f"{resolved_base}|{selector.species}|{resolved_departure}".encode("utf-8")
-    ).hexdigest()[:16]
+
+
+def materialize_nlte_info_with_departure_overrides(
+    *,
+    base_info_path: str,
+    overrides: Sequence[tuple[NlteAsciiSelector, str]],
+    output_root: str,
+) -> str:
+    """Write a species map that puts every override species in NLTE.
+
+    Each ``(selector, departure file)`` pair sets that species to ``'nlte'``
+    with the given ASCII departure file (copied into the cache, so bsyn does not
+    depend on the source directory). Species the base map lists but that are not
+    overridden keep their entry. An override species missing from the base map
+    is added when its selector names a ``model_atom``, else it is an error.
+
+    bsyn reads one model-atom directory, so when any selector names its own
+    model atom, every atom the map needs is linked into one cached directory.
+    The result is cached by content and reused when complete.
+    """
+    resolved_base = _as_abspath(base_info_path)
+    targets: dict[int, tuple[NlteAsciiSelector, str, str]] = {}
+    for selector, departure_file_path in overrides:
+        z = PERIODIC_TABLE[_normalize_key(selector.species)]
+        if z in targets:
+            raise ValueError(f"species {selector.species} is overridden twice")
+        resolved_departure = _as_abspath(departure_file_path)
+        targets[z] = (
+            selector,
+            resolved_departure,
+            _target_departure_cache_name(resolved_departure, atomic_number=z),
+        )
+    if not targets:
+        raise ValueError("no NLTE departure overrides given")
+
+    key = "|".join(
+        f"{z}:{sel.species}:{dep}:{_as_abspath(sel.model_atom) if sel.model_atom else ''}"
+        for z, (sel, dep, _) in sorted(targets.items())
+    )
+    if len(targets) == 1 and not next(iter(targets.values()))[0].model_atom:
+        # Keep the cache key of the one-species form unchanged.
+        sel, dep, _ = next(iter(targets.values()))
+        key = f"{sel.species}|{dep}"
+    digest = hashlib.sha256(f"{resolved_base}|{key}".encode("utf-8")).hexdigest()[:16]
     target_root = os.path.join(_as_abspath(output_root), "nlte_ascii_info_cache", digest)
     info_path = os.path.join(target_root, "SPECIES_LTE_NLTE.dat")
+    expected_names = {z: name for z, (_, _, name) in targets.items()}
     if os.path.isfile(info_path) and _materialized_nlte_info_is_complete(
         info_path,
-        target_atomic_number=target_atomic_number,
-        expected_target_departure_name=target_departure_name,
+        expected_departure_names=expected_names,
     ):
         return info_path
 
@@ -727,55 +944,93 @@ def materialize_nlte_info_with_departure_override(
     staged_departure_dir = os.path.join(target_root, "departures")
     os.makedirs(staged_departure_dir, exist_ok=True)
 
+    # (atom file name in the map, source path) for atoms named by selectors.
+    own_atoms = {
+        z: (os.path.basename(sel.model_atom), _as_abspath(sel.model_atom))
+        for z, (sel, _, _) in targets.items()
+        if sel.model_atom
+    }
+
     rewritten_entries: list[NlteInfoEntry] = []
-    found_target_species = False
+    found: set[int] = set()
     for entry in entries:
         original_departure_name = str(entry.departure_file).strip()
-        rewritten_departure_name = original_departure_name
-        rewritten_bin_flag = entry.bin_flag
+        rewritten = entry
         source_path = ""
+        if entry.atomic_number in targets:
+            found.add(entry.atomic_number)
+            _, source_path, cache_name = targets[entry.atomic_number]
+            rewritten = dataclasses.replace(
+                entry,
+                nlte_flag="nlte",
+                departure_file=cache_name,
+                bin_flag="ascii",
+                model_atom_file=own_atoms.get(entry.atomic_number, (entry.model_atom_file, ""))[0],
+            )
+        elif original_departure_name:
+            source_path = os.path.join(departure_path, original_departure_name)
 
-        if original_departure_name:
-            if entry.atomic_number == target_atomic_number:
-                found_target_species = True
-                source_path = resolved_departure
-                rewritten_departure_name = target_departure_name
-                rewritten_bin_flag = "ascii"
-            else:
-                source_path = os.path.join(departure_path, original_departure_name)
-
-            if source_path and os.path.isfile(source_path):
-                # Copy the selected override into the cache so BSYN does not depend
-                # on the source departure directory staying available.
+        if source_path:
+            is_target = entry.atomic_number in targets
+            if os.path.isfile(source_path):
                 _stage_departure_file(
                     source_path,
-                    os.path.join(staged_departure_dir, rewritten_departure_name),
-                    prefer_copy=entry.atomic_number == target_atomic_number,
+                    os.path.join(staged_departure_dir, rewritten.departure_file),
+                    prefer_copy=is_target,
                 )
-            elif str(entry.nlte_flag).strip().lower().startswith("nlte") or entry.atomic_number == target_atomic_number:
+            elif is_target or str(entry.nlte_flag).strip().lower().startswith("nlte"):
                 raise FileNotFoundError(
                     f"Referenced NLTE departure file does not exist: {source_path or original_departure_name}"
                 )
+        rewritten_entries.append(rewritten)
 
+    for z, (selector, source_path, cache_name) in sorted(targets.items()):
+        if z in found:
+            continue
+        if z not in own_atoms:
+            raise KeyError(
+                f"Species {selector.species} (Z={z}) was not found in base NLTE info file {resolved_base}; "
+                "list it there or give its model_atom in nlte_ascii_departures"
+            )
+        _stage_departure_file(source_path, os.path.join(staged_departure_dir, cache_name), prefer_copy=True)
         rewritten_entries.append(
-            dataclasses.replace(
-                entry,
-                departure_file=rewritten_departure_name,
-                bin_flag=rewritten_bin_flag,
+            NlteInfoEntry(
+                atomic_number=z,
+                element=selector.species,
+                nlte_flag="nlte",
+                model_atom_file=own_atoms[z][0],
+                departure_file=cache_name,
+                bin_flag="ascii",
             )
         )
 
-    if not found_target_species:
-        raise KeyError(
-            f"Species {selector.species} (Z={target_atomic_number}) was not found in base NLTE info file {resolved_base}"
-        )
+    atom_dir = model_path
+    if own_atoms:
+        atom_dir = os.path.join(target_root, "atoms")
+        os.makedirs(atom_dir, exist_ok=True)
+        for entry in rewritten_entries:
+            name = str(entry.model_atom_file).strip()
+            if not name:
+                continue
+            if entry.atomic_number in own_atoms:
+                src = own_atoms[entry.atomic_number][1]
+            elif str(entry.nlte_flag).strip().lower().startswith("nlte"):
+                src = os.path.join(model_path, name)
+            else:
+                continue
+            if not os.path.isfile(src):
+                raise FileNotFoundError(f"NLTE model atom not found: {src}")
+            dst = os.path.join(atom_dir, name)
+            if os.path.lexists(dst) and os.path.realpath(dst) != os.path.realpath(src):
+                raise ValueError(f"two different model atoms are both named {name}")
+            _stage_departure_file(src, dst)
 
     os.makedirs(target_root, exist_ok=True)
     temp_info_path = f"{info_path}.tmp-{os.getpid()}"
     with open(temp_info_path, "w", encoding="utf-8") as handle:
         handle.write("# Auto-generated by nlte_ascii_departures.py\n")
         handle.write("# path for model atom files     ! don't change this line !\n")
-        handle.write(f"{_ensure_trailing_sep(model_path)}\n")
+        handle.write(f"{_ensure_trailing_sep(atom_dir)}\n")
         handle.write("#\n")
         handle.write("# path for departure files      ! don't change this line !\n")
         handle.write(f"{_ensure_trailing_sep(staged_departure_dir)}\n")

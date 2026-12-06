@@ -58,6 +58,8 @@ except ImportError:
         "nlte_ascii_abundance_scale",
         "nlte_ascii_solar_abundance",
         "nlte_ascii_match",
+        "nlte_ascii_model_atom",
+        "nlte_ascii_abundance_tolerance",
     )
 
 PROVENANCE_FILENAMES: Tuple[str, ...] = (

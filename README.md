@@ -260,7 +260,7 @@ python3 scripts/validate_nlte_config.py --config configs/pipeline/my_nlte.json
 python3 scripts/pipeline_from_config.py --config configs/pipeline/my_nlte.json
 ```
 
-Several elements at once (each gets its own departure directory and species map; one element is NLTE per run):
+Departures for several elements (each gets its own departure directory and species map):
 
 ```bash
 python3 scripts/setup_nlte.py Fe Mg Ca --teff 4500:6500 --logg 3.5:5 --feh=-2:0.5 --turb 02
@@ -269,6 +269,32 @@ python3 scripts/setup_nlte.py Fe Mg Ca --teff 4500:6500 --logg 3.5:5 --feh=-2:0.
 For elements other than Fe the script also downloads the model atom and writes
 `input_files/nlte_data/species_maps/SPECIES_LTE_NLTE_<El>.dat`. It prints the `nlte_info_file` line to add, and the
 grid needs a `[X/Fe]` column named after the element (e.g. `mg` in `grid.abundances`).
+
+To treat several elements in NLTE **in the same run**, make `nlte_ascii_departures` a list with one entry per
+element. Each entry takes the keys of the single form plus an optional `model_atom`:
+
+```json
+"nlte_ascii_departures": [
+  {"directory": "input_files/nlte_data/ascii/Ca", "species": "Ca", "abundance_column": "ca",
+   "model_atom": "input_files/nlte_data/atoms/atom.ca105b"},
+  {"directory": "input_files/nlte_data/ascii/Fe", "species": "Fe", "abundance_column": "feh"}
+]
+```
+
+For every star the pipeline picks one departure file per element and writes a species map with all of them set
+to `'nlte'`. An element needs either a `model_atom` or a line in the `nlte_info_file` species map (Fe's is in
+`DATA/SPECIES_LTE_NLTE.dat`). In the grid's rows, the selector columns hold the elements' values joined by `;`, in
+list order. The per-star output columns (`nlte_ascii_species`, `nlte_ascii_departure_file_abundance`, …) are joined
+the same way. A single mapping still means one element and keeps the old column layout.
+
+By default a star takes the abundance of the departure file it was matched to (with `match: "nearest"` that can
+differ from the star's own). Grids built on another solar scale are always slightly off: Fe files sit at
+7.50 + [Fe/H] while `bsyn` uses 7.51. An entry's `abundance_tolerance` (dex) changes this. A file within the
+tolerance counts as a match and the star keeps its own abundance; a file further away fails that star.
+`bsyn` itself stops ("Change abundance in script!") unless a departure file's abundance equals the star's to
+10⁻⁴ dex, so it is handed a cached copy whose abundance line is set to the star's value. The departure coefficients
+are unchanged, and the source file is never modified. The output's `nlte_ascii_departure_file_abundance` and
+`nlte_ascii_applied_abundance` columns record both values.
 
 #### Depth-scale tolerance: `turbospectrum.nlte.tau_tolerance_dex` (default **0.001 dex**, on unless you change it)
 
@@ -708,7 +734,7 @@ All tests are self-contained, use temporary directories, and require no external
 | Continuum reconstruction         | `test_spectrum_reconstruction.py`                            |
 | Flux/Intensity mode extraction   | `test_spectrum_reconstruction.py`                            |
 | Flux metadata inference          | `test_spectrum_reconstruction.py`                            |
-| NLTE departure handling (ASCII)  | `test_nlte_ascii_departures.py`                              |
+| NLTE departure handling (ASCII)  | `test_nlte_ascii_departures.py`, `test_nlte_multi_species.py` |
 | Shard merging                    | `test_merge_spectra_shards.py`                               |
 | Dataset validation               | `test_validate_dataset.py`                                   |
 | Shard completeness checking      | `test_validate_dataset.py`                                   |

@@ -20,9 +20,9 @@ from typing import Any, Dict, List, Mapping, Sequence
 import numpy as np
 
 try:
-    from .nlte_ascii_departures import build_nlte_ascii_selector_columns, normalize_nlte_ascii_selector
+    from .nlte_ascii_departures import build_nlte_ascii_selector_columns, normalize_nlte_ascii_selectors
 except ImportError:
-    from nlte_ascii_departures import build_nlte_ascii_selector_columns, normalize_nlte_ascii_selector
+    from nlte_ascii_departures import build_nlte_ascii_selector_columns, normalize_nlte_ascii_selectors
 
 try:
     from .run_turbospectrum import _nearest_turb_label, _normalize_turbulence_id
@@ -358,16 +358,10 @@ def resolve_regular_sampling(config: Mapping[str, Any], rng: Any = None, base_di
         for k in _ordered_abundance_keys(abund_section)
     }
 
-    nlte_ascii_cfg = grid.get("nlte_ascii_departures") if isinstance(grid.get("nlte_ascii_departures"), Mapping) else {}
-    nlte_ascii_selector = normalize_nlte_ascii_selector(
-        directory=nlte_ascii_cfg.get("directory"),
-        species=nlte_ascii_cfg.get("species"),
-        abundance_column=nlte_ascii_cfg.get("abundance_column"),
-        abundance_scale=nlte_ascii_cfg.get("abundance_scale"),
-        solar_abundance=nlte_ascii_cfg.get("solar_abundance"),
-        match=nlte_ascii_cfg.get("match"),
-        base_dir=base_dir,
-    )
+    nlte_ascii_cfg = grid.get("nlte_ascii_departures")
+    if not isinstance(nlte_ascii_cfg, (Mapping, list, tuple)):
+        nlte_ascii_cfg = None
+    nlte_ascii_selector = normalize_nlte_ascii_selectors(nlte_ascii_cfg, base_dir=base_dir)
 
     limits = grid.get("limits") if isinstance(grid.get("limits"), Mapping) else {}
     max_rows = int(limits.get("max_rows", 2_000_000))

@@ -212,9 +212,9 @@ def _resolve_ml_sampling(config: Mapping[str, Any], rng: np.random.Generator, ba
     nlte_ascii_cfg = config.get("nlte_ascii_departures") or {}
 
     try:
-        from .nlte_ascii_departures import build_nlte_ascii_selector_columns, normalize_nlte_ascii_selector
+        from .nlte_ascii_departures import build_nlte_ascii_selector_columns, normalize_nlte_ascii_selectors
     except ImportError:
-        from nlte_ascii_departures import build_nlte_ascii_selector_columns, normalize_nlte_ascii_selector
+        from nlte_ascii_departures import build_nlte_ascii_selector_columns, normalize_nlte_ascii_selectors
 
     bounds: List[Tuple[float, float]] = []
     for name in ["teff", "logg", "feh"]:
@@ -347,15 +347,7 @@ def _resolve_ml_sampling(config: Mapping[str, Any], rng: np.random.Generator, ba
             element,
             np.full(sample_count, fixed_abundances.get(element, "+0.00"), dtype=object),
         )
-    nlte_ascii_selector = normalize_nlte_ascii_selector(
-        directory=nlte_ascii_cfg.get("directory"),
-        species=nlte_ascii_cfg.get("species"),
-        abundance_column=nlte_ascii_cfg.get("abundance_column"),
-        abundance_scale=nlte_ascii_cfg.get("abundance_scale"),
-        solar_abundance=nlte_ascii_cfg.get("solar_abundance"),
-        match=nlte_ascii_cfg.get("match"),
-        base_dir=base_dir,
-    )
+    nlte_ascii_selector = normalize_nlte_ascii_selectors(nlte_ascii_cfg, base_dir=base_dir)
     out.update(build_nlte_ascii_selector_columns(sample_count, nlte_ascii_selector))
     return out
 
@@ -570,19 +562,11 @@ def _resolve_rerun_csv_sampling(config: Mapping[str, Any], base_dir: str | None 
     fill("calculation_mode", str(synthesis_cfg.get("calculation_mode", config.get("calculation_mode", "LTE"))))
 
     try:
-        from .nlte_ascii_departures import build_nlte_ascii_selector_columns, normalize_nlte_ascii_selector
+        from .nlte_ascii_departures import build_nlte_ascii_selector_columns, normalize_nlte_ascii_selectors
     except ImportError:
-        from nlte_ascii_departures import build_nlte_ascii_selector_columns, normalize_nlte_ascii_selector
+        from nlte_ascii_departures import build_nlte_ascii_selector_columns, normalize_nlte_ascii_selectors
     nlte_ascii_cfg = config.get("nlte_ascii_departures") or {}
-    selector = normalize_nlte_ascii_selector(
-        directory=nlte_ascii_cfg.get("directory"),
-        species=nlte_ascii_cfg.get("species"),
-        abundance_column=nlte_ascii_cfg.get("abundance_column"),
-        abundance_scale=nlte_ascii_cfg.get("abundance_scale"),
-        solar_abundance=nlte_ascii_cfg.get("solar_abundance"),
-        match=nlte_ascii_cfg.get("match"),
-        base_dir=base_dir,
-    )
+    selector = normalize_nlte_ascii_selectors(nlte_ascii_cfg, base_dir=base_dir)
     for name, values in build_nlte_ascii_selector_columns(n, selector).items():
         if name not in columns:
             columns[name] = values

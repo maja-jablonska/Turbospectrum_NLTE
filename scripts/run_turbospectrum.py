@@ -23,23 +23,25 @@ try:
     from .nlte_ascii_departures import (
         NLTE_ASCII_CONTROL_KEYS,
         ensure_nlte_info_paths_slash_terminated,
-        materialize_nlte_info_with_departure_override,
+        materialize_nlte_info_with_departure_overrides,
         read_departure_file_abundance,
+        relabel_departure_abundance,
         align_departure_tau,
         resolve_absolute_abundance,
         select_departure_file,
-        selector_from_row,
+        selectors_from_row,
     )
 except ImportError:
     from nlte_ascii_departures import (
         NLTE_ASCII_CONTROL_KEYS,
         ensure_nlte_info_paths_slash_terminated,
-        materialize_nlte_info_with_departure_override,
+        materialize_nlte_info_with_departure_overrides,
         read_departure_file_abundance,
+        relabel_departure_abundance,
         align_departure_tau,
         resolve_absolute_abundance,
         select_departure_file,
-        selector_from_row,
+        selectors_from_row,
     )
 
 # =============================================================================
@@ -1647,21 +1649,77 @@ def _resolve_nlte_ascii_runtime_info(
     config: TurbospectrumConfig,
     model_input_path: str,
 ) -> Optional[Dict[str, Any]]:
+    """Pick each NLTE species' departure file for this row and write the species map.
+
+    Returns None when the row has no NLTE ASCII selector. Otherwise a dict with
+    ``nlte_info_file`` (the species map for bsyn) and ``species_info``, one dict
+    per species in config order. For convenience the first species' fields are
+    also at the top level (the one-species layout older callers read).
+    """
     if not config.nlte:
         return None
 
-    selector = selector_from_row(params)
-    if selector is None:
+    selectors = selectors_from_row(params)
+    if not selectors:
         return None
 
     model_stem = os.path.splitext(os.path.basename(str(model_input_path)))[0]
-    target_abundance, abundance_column = resolve_absolute_abundance(params, selector)
-    selected_candidate = select_departure_file(
-        directory=selector.directory,
-        model_stem=model_stem,
-        abundance=target_abundance,
-        match=selector.match,
+    tmp_root = os.path.abspath(
+        str(config.tmp_dir if config.tmp_dir else os.path.join(config.project_root, "tmp"))
     )
+    species_info: List[Dict[str, Any]] = []
+    overrides = []
+    for selector in selectors:
+        target_abundance, abundance_column = resolve_absolute_abundance(params, selector)
+        selected_candidate = select_departure_file(
+            directory=selector.directory,
+            model_stem=model_stem,
+            abundance=target_abundance,
+            match=selector.match,
+        )
+        departure_for_bsyn, tau_offset_dex = align_departure_tau(
+            selected_candidate.path,
+            str(model_input_path),
+            tolerance_dex=config.nlte_tau_tolerance_dex,
+            output_root=tmp_root,
+        )
+        if departure_for_bsyn != selected_candidate.path:
+            logging.getLogger("turbospectrum").warning(
+                "NLTE departures %s: depth scale differs from %s by up to %.1e dex; relabelled with the "
+                "model's log tau5 (turbospectrum.nlte.tau_tolerance_dex=%g)",
+                os.path.basename(selected_candidate.path), os.path.basename(str(model_input_path)),
+                tau_offset_dex, config.nlte_tau_tolerance_dex,
+            )
+        tau_relabelled = departure_for_bsyn != selected_candidate.path
+        file_abundance = float(read_departure_file_abundance(selected_candidate.path))
+        applied_abundance = file_abundance
+        if selector.abundance_tolerance is not None:
+            offset = abs(file_abundance - float(target_abundance))
+            if offset > selector.abundance_tolerance + 1e-9:
+                raise ValueError(
+                    f"{selector.species}: nearest departure file {os.path.basename(selected_candidate.path)} has "
+                    f"A={file_abundance:+0.3f}, {offset:.3f} dex from the star's {float(target_abundance):+0.3f}, "
+                    f"beyond abundance_tolerance={selector.abundance_tolerance:g}"
+                )
+            applied_abundance = float(target_abundance)
+            # bsyn insists the file's abundance equals the star's (to 1e-4 dex): hand it a copy that says so.
+            departure_for_bsyn = relabel_departure_abundance(
+                departure_for_bsyn, applied_abundance, output_root=tmp_root
+            )
+        overrides.append((selector, departure_for_bsyn))
+        species_info.append({
+            "departure_file": selected_candidate.path,
+            "target_abundance": float(target_abundance),
+            "matched_abundance": float(selected_candidate.abundance),
+            "departure_file_abundance": file_abundance,
+            "applied_abundance": applied_abundance,
+            "abundance_column": abundance_column,
+            "species": selector.species,
+            "model_stem": model_stem,
+            "tau_offset_dex": float(tau_offset_dex),
+            "tau_relabelled": tau_relabelled,
+            "abundance_relabelled": abs(applied_abundance - file_abundance) > 1e-6,
+        })
 
     base_nlte_info_file = os.path.abspath(
         str(
@@ -1670,41 +1728,31 @@ def _resolve_nlte_ascii_runtime_info(
             else os.path.join(config.project_root, "DATA", "SPECIES_LTE_NLTE.dat")
         )
     )
-    tmp_root = os.path.abspath(
-        str(config.tmp_dir if config.tmp_dir else os.path.join(config.project_root, "tmp"))
-    )
-    departure_for_bsyn, tau_offset_dex = align_departure_tau(
-        selected_candidate.path,
-        str(model_input_path),
-        tolerance_dex=config.nlte_tau_tolerance_dex,
-        output_root=tmp_root,
-    )
-    if departure_for_bsyn != selected_candidate.path:
-        logging.getLogger("turbospectrum").warning(
-            "NLTE departures %s: depth scale differs from %s by up to %.1e dex; relabelled with the "
-            "model's log tau5 (turbospectrum.nlte.tau_tolerance_dex=%g)",
-            os.path.basename(selected_candidate.path), os.path.basename(str(model_input_path)),
-            tau_offset_dex, config.nlte_tau_tolerance_dex,
-        )
-    runtime_nlte_info_file = materialize_nlte_info_with_departure_override(
+    runtime_nlte_info_file = materialize_nlte_info_with_departure_overrides(
         base_info_path=base_nlte_info_file,
-        selector=selector,
-        departure_file_path=departure_for_bsyn,
+        overrides=overrides,
         output_root=tmp_root,
     )
-    departure_file_abundance = read_departure_file_abundance(selected_candidate.path)
+    return {**species_info[0], "nlte_info_file": runtime_nlte_info_file, "species_info": species_info}
+
+
+def _nlte_ascii_result_fields(info: Mapping[str, Any]) -> Dict[str, str]:
+    """Per-row result metadata; several species are joined with ';' in config order."""
+    items = info.get("species_info") or [info]
+
+    def join(fn) -> str:
+        return ";".join(fn(item) for item in items)
 
     return {
-        "nlte_info_file": runtime_nlte_info_file,
-        "departure_file": selected_candidate.path,
-        "target_abundance": float(target_abundance),
-        "matched_abundance": float(selected_candidate.abundance),
-        "departure_file_abundance": float(departure_file_abundance),
-        "abundance_column": abundance_column,
-        "species": selector.species,
-        "model_stem": model_stem,
-        "tau_offset_dex": float(tau_offset_dex),
-        "tau_relabelled": departure_for_bsyn != selected_candidate.path,
+        "nlte_ascii_departure_file": join(lambda i: str(i["departure_file"])),
+        "nlte_ascii_target_abundance": join(lambda i: f"{i['target_abundance']:+0.3f}"),
+        "nlte_ascii_matched_abundance": join(lambda i: f"{i['matched_abundance']:+0.3f}"),
+        "nlte_ascii_departure_file_abundance": join(lambda i: f"{i['departure_file_abundance']:+0.3f}"),
+        "nlte_ascii_applied_abundance": join(lambda i: f"{i['applied_abundance']:+0.3f}"),
+        "nlte_ascii_species": join(lambda i: str(i["species"])),
+        "nlte_ascii_abundance_column": join(lambda i: str(i["abundance_column"])),
+        "nlte_ascii_tau_relabelled": join(lambda i: "1" if i.get("tau_relabelled") else "0"),
+        "nlte_ascii_tau_offset_dex": join(lambda i: f"{i.get('tau_offset_dex', float('nan')):.2e}"),
     }
 
 # Distance scales of the nearest-atmosphere snap, roughly matching common MARCS
@@ -2258,18 +2306,7 @@ def run_single_synthesis(args):
     def build_result(status: str, message: str, *, output_path: str = "", log_path: str = ""):
         extra_params: Dict[str, Any] = {}
         if nlte_ascii_info is not None:
-            extra_params.update(
-                {
-                    "nlte_ascii_departure_file": nlte_ascii_info["departure_file"],
-                    "nlte_ascii_target_abundance": f"{nlte_ascii_info['target_abundance']:+0.3f}",
-                    "nlte_ascii_matched_abundance": f"{nlte_ascii_info['matched_abundance']:+0.3f}",
-                    "nlte_ascii_departure_file_abundance": f"{nlte_ascii_info['departure_file_abundance']:+0.3f}",
-                    "nlte_ascii_species": nlte_ascii_info["species"],
-                    "nlte_ascii_abundance_column": nlte_ascii_info["abundance_column"],
-                    "nlte_ascii_tau_relabelled": "1" if nlte_ascii_info.get("tau_relabelled") else "0",
-                    "nlte_ascii_tau_offset_dex": f"{nlte_ascii_info.get('tau_offset_dex', float('nan')):.2e}",
-                }
-            )
+            extra_params.update(_nlte_ascii_result_fields(nlte_ascii_info))
         return {
             "base_name": base_name,
             "params": {
@@ -2396,9 +2433,10 @@ def run_single_synthesis(args):
             )
         if nlte_ascii_info is not None:
             nlte_info_file_for_run = str(nlte_ascii_info["nlte_info_file"])
-            runtime_abundances[_normalize_abundance_key(nlte_ascii_info["species"])] = (
-                f"{nlte_ascii_info['departure_file_abundance']:+0.3f}"
-            )
+            for item in nlte_ascii_info["species_info"]:
+                runtime_abundances[_normalize_abundance_key(item["species"])] = (
+                    f"{item['applied_abundance']:+0.3f}"
+                )
         elif nlte_info_file_for_run and os.path.isfile(nlte_info_file_for_run):
             # Guard against the Fortran path-concat bug when ASCII materialization
             # does not run: ensure the NLTE info file's path lines end with '/'.
@@ -2448,30 +2486,28 @@ def run_single_synthesis(args):
                 f"widen={atm_bracket['widen']} model={model_input_path} "
                 f"corners={[os.path.basename(p) for p in atm_bracket['paths']]}\n"
             )
-        if nlte_ascii_info is not None:
+        for item in (nlte_ascii_info or {}).get("species_info", []):
             log.write(
                 "NLTE ASCII departure override: "
-                f"species={nlte_ascii_info['species']} "
-                f"column={nlte_ascii_info['abundance_column']} "
-                f"target_abundance={nlte_ascii_info['target_abundance']:+0.3f} "
-                f"matched_abundance={nlte_ascii_info['matched_abundance']:+0.3f} "
-                f"departure_file_abundance={nlte_ascii_info['departure_file_abundance']:+0.3f} "
-                f"applied_abundance={runtime_abundances.get(_normalize_abundance_key(nlte_ascii_info['species']), '')} "
-                f"model_stem={nlte_ascii_info['model_stem']} "
-                f"file={nlte_ascii_info['departure_file']}\n"
+                f"species={item['species']} "
+                f"column={item['abundance_column']} "
+                f"target_abundance={item['target_abundance']:+0.3f} "
+                f"matched_abundance={item['matched_abundance']:+0.3f} "
+                f"departure_file_abundance={item['departure_file_abundance']:+0.3f} "
+                f"applied_abundance={runtime_abundances.get(_normalize_abundance_key(item['species']), '')} "
+                f"model_stem={item['model_stem']} "
+                f"file={item['departure_file']}\n"
             )
-            abundance_delta = abs(
-                float(nlte_ascii_info["departure_file_abundance"]) - float(nlte_ascii_info["target_abundance"])
-            )
+            abundance_delta = abs(float(item["applied_abundance"]) - float(item["target_abundance"]))
             if abundance_delta > 0.25:
                 log.write(
                     "WARNING: NLTE ASCII override is using a distant abundance match; "
-                    f"delta={abundance_delta:+0.3f} "
-                    f"target={nlte_ascii_info['target_abundance']:+0.3f} "
-                    f"applied={nlte_ascii_info['departure_file_abundance']:+0.3f} "
+                    f"species={item['species']} delta={abundance_delta:+0.3f} "
+                    f"target={item['target_abundance']:+0.3f} "
+                    f"applied={item['applied_abundance']:+0.3f} "
                     "consider setting nlte_ascii_match='exact' to fail fast instead of silently using the nearest file.\n"
                 )
-        
+
         # ---------------------------------------------------------------------
         # Step 1: BABSMA (Continuous Opacity)
         # ---------------------------------------------------------------------

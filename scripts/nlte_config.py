@@ -76,16 +76,29 @@ def apply_single_nlte_switch(
     return synthesis_cfg
 
 
-def resolve_nlte_ascii_cfg(*candidates: Any) -> Dict[str, Any]:
-    """Return the first non-empty ``nlte_ascii_departures`` mapping.
+def resolve_nlte_ascii_cfg(*candidates: Any) -> Any:
+    """Return the first non-empty ``nlte_ascii_departures`` value.
 
     Lets every entry point accept the block either at the top level of the config
     or nested under ``grid`` — pass the candidate locations in priority order.
+    The value is a mapping (one NLTE species) or a list of mappings (several);
+    ``{}`` when there is none.
     """
     for candidate in candidates:
         if isinstance(candidate, Mapping) and candidate:
             return dict(candidate)
+        if isinstance(candidate, (list, tuple)) and candidate:
+            return [dict(item) for item in candidate if isinstance(item, Mapping)]
     return {}
+
+
+def nlte_ascii_entries(nlte_ascii_cfg: Any) -> list[Dict[str, Any]]:
+    """The per-species entries of an ``nlte_ascii_departures`` value."""
+    if isinstance(nlte_ascii_cfg, Mapping):
+        return [dict(nlte_ascii_cfg)] if nlte_ascii_cfg else []
+    if isinstance(nlte_ascii_cfg, (list, tuple)):
+        return [dict(item) for item in nlte_ascii_cfg if isinstance(item, Mapping)]
+    return []
 
 
 def nlte_is_enabled(synthesis_cfg: Mapping[str, Any], calculation_mode: Any = None) -> bool:
@@ -113,7 +126,7 @@ def preflight_nlte(
     project_root: str,
     enabled: bool,
     nlte_info_file: Any = "",
-    nlte_ascii_cfg: Mapping[str, Any] | None = None,
+    nlte_ascii_cfg: Any = None,
     nlte_ascii_base_dir: Any = None,
 ) -> list[str]:
     """Validate that the inputs an NLTE run needs are actually present.
@@ -131,17 +144,21 @@ def preflight_nlte(
     if not enabled:
         return problems
 
-    ascii_cfg = dict(nlte_ascii_cfg) if isinstance(nlte_ascii_cfg, Mapping) else {}
+    ascii_entries = [e for e in nlte_ascii_entries(nlte_ascii_cfg) if e.get("directory")]
 
-    if ascii_cfg.get("directory"):
-        # --- ASCII per-abundance departures ------------------------------------
-        directory = _resolve_against(str(ascii_cfg["directory"]), nlte_ascii_base_dir)
-        if not os.path.isdir(directory):
-            problems.append(f"NLTE ASCII departure directory not found: {directory}")
-        else:
-            entries = [e for e in os.listdir(directory) if not e.startswith(".")]
-            if not entries:
-                problems.append(f"NLTE ASCII departure directory is empty: {directory}")
+    if ascii_entries:
+        # --- ASCII per-abundance departures, one entry per NLTE species --------
+        for ascii_cfg in ascii_entries:
+            directory = _resolve_against(str(ascii_cfg["directory"]), nlte_ascii_base_dir)
+            if not os.path.isdir(directory):
+                problems.append(f"NLTE ASCII departure directory not found: {directory}")
+            else:
+                entries = [e for e in os.listdir(directory) if not e.startswith(".")]
+                if not entries:
+                    problems.append(f"NLTE ASCII departure directory is empty: {directory}")
+            atom = str(ascii_cfg.get("model_atom") or "").strip()
+            if atom and not os.path.isfile(_resolve_against(atom, nlte_ascii_base_dir)):
+                problems.append(f"NLTE model atom not found: {_resolve_against(atom, nlte_ascii_base_dir)}")
     else:
         # --- Binary departure grids via the info file --------------------------
         info = str(nlte_info_file or "").strip()
@@ -229,7 +246,7 @@ def preflight_nlte_from_config(
         cfg.get("nlte_ascii_departures"),
         _cfg_get(cfg, "grid", "nlte_ascii_departures"),
     )
-    workflow = "ascii" if ascii_cfg.get("directory") else "binary"
+    workflow = "ascii" if any(e.get("directory") for e in nlte_ascii_entries(ascii_cfg)) else "binary"
     problems = preflight_nlte(
         project_root=project_root,
         enabled=enabled,

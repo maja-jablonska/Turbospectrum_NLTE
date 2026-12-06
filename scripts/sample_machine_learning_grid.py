@@ -15,7 +15,7 @@ import json
 import os
 import logging
 import time
-from typing import Any, Dict, Sequence
+from typing import Any, Dict, Mapping, Sequence
 
 import numpy as np
 import polars as pl
@@ -23,9 +23,9 @@ import zarr
 from numcodecs import VLenUTF8
 
 try:
-    from .nlte_ascii_departures import normalize_nlte_ascii_selector
+    from .nlte_ascii_departures import normalize_nlte_ascii_selectors
 except ImportError:
-    from nlte_ascii_departures import normalize_nlte_ascii_selector
+    from nlte_ascii_departures import normalize_nlte_ascii_selectors
 
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -276,7 +276,7 @@ def main() -> None:
     rng = np.random.default_rng(seed)
     # Merge CLI NLTE-ASCII overrides into the config so the shared sampler
     # (generate_grid.resolve_grid_columns) produces matching selector columns.
-    nlte_ascii_cfg = dict(config.get("nlte_ascii_departures") or {})
+    raw_nlte_ascii = config.get("nlte_ascii_departures") or {}
     _nlte_cli = {
         "directory": args.nlte_ascii_dir,
         "species": args.nlte_ascii_species,
@@ -285,7 +285,13 @@ def main() -> None:
         "solar_abundance": args.nlte_ascii_solar_abundance,
         "match": args.nlte_ascii_match,
     }
-    nlte_ascii_cfg.update({k: v for k, v in _nlte_cli.items() if v is not None})
+    _nlte_cli = {k: v for k, v in _nlte_cli.items() if v is not None}
+    if isinstance(raw_nlte_ascii, Mapping):
+        nlte_ascii_cfg: Any = {**raw_nlte_ascii, **_nlte_cli}
+    elif _nlte_cli:
+        raise SystemExit("--nlte-ascii-* options cannot override a multi-species nlte_ascii_departures list")
+    else:
+        nlte_ascii_cfg = [dict(item) for item in raw_nlte_ascii]
     # A CLI --nlte-ascii-dir is resolved relative to CWD; a config value is
     # resolved relative to the config dir (matches the previous behaviour).
     nlte_base_dir = None if args.nlte_ascii_dir is not None else cfg_dir
@@ -296,20 +302,12 @@ def main() -> None:
         effective_config["num_samples"] = int(args.samples)
 
     # Built only for logging; the sampler rebuilds it internally from the config.
-    nlte_ascii_selector = normalize_nlte_ascii_selector(
-        directory=nlte_ascii_cfg.get("directory"),
-        species=nlte_ascii_cfg.get("species"),
-        abundance_column=nlte_ascii_cfg.get("abundance_column"),
-        abundance_scale=nlte_ascii_cfg.get("abundance_scale"),
-        solar_abundance=nlte_ascii_cfg.get("solar_abundance"),
-        match=nlte_ascii_cfg.get("match"),
-        base_dir=nlte_base_dir,
-    )
+    nlte_ascii_selectors = normalize_nlte_ascii_selectors(nlte_ascii_cfg, base_dir=nlte_base_dir)
 
     logger.info("Loaded config: %s", os.path.abspath(args.config))
     logger.info("Sampling: target_rows=%d seed=%s resume=%s", sample_count, seed, args.resume)
     logger.info("Versions: polars=%s zarr=%s numpy=%s", getattr(pl, "__version__", "?"), getattr(zarr, "__version__", "?"), getattr(np, "__version__", "?"))
-    if nlte_ascii_selector is not None:
+    for nlte_ascii_selector in nlte_ascii_selectors:
         logger.info(
             "NLTE ASCII departures: dir=%s species=%s abundance_column=%s scale=%s match=%s",
             nlte_ascii_selector.directory,
