@@ -26,6 +26,10 @@ try:
         materialize_nlte_info_with_departure_overrides,
         read_departure_file_abundance,
         relabel_departure_abundance,
+        interpolate_bracket_departures,
+        DeparturesNotFound,
+        read_interpolated_model_log_tau,
+        read_marcs_log_tau5,
         align_departure_tau,
         resolve_absolute_abundance,
         select_departure_file,
@@ -38,6 +42,10 @@ except ImportError:
         materialize_nlte_info_with_departure_overrides,
         read_departure_file_abundance,
         relabel_departure_abundance,
+        interpolate_bracket_departures,
+        DeparturesNotFound,
+        read_interpolated_model_log_tau,
+        read_marcs_log_tau5,
         align_departure_tau,
         resolve_absolute_abundance,
         select_departure_file,
@@ -491,9 +499,6 @@ class TurbospectrumConfig:
         self.nlte_tau_tolerance_dex = float(self.nlte_tau_tolerance_dex)
         if not self.nlte_tau_tolerance_dex >= 0:
             raise ValueError(f"nlte.tau_tolerance_dex must be >= 0, got {self.nlte_tau_tolerance_dex!r}")
-        if self.atmosphere_selection == "interpolate" and self.nlte:
-            # NLTE departure lookup keys on the MARCS model stem of the atmosphere file.
-            raise ValueError("atmosphere_selection='interpolate' is not supported with NLTE yet")
         # Intentionally no Intensity default of mode="random": the per-row
         # consumer chooses "nearest" when the row has a target mu, else "random".
         if self.worker_memory_gb not in (None, ""):
@@ -1115,7 +1120,10 @@ _MARCS_COMP_KEYS = ("marcs_fe_h", "marcs_a_fe", "marcs_c_fe", "marcs_n_fe", "mar
 # marcs_interp is set only under atmosphere_selection="interpolate": 0 = a MARCS
 # node file used as is, 1 = interpolated from the nearest bracket, 1 + k = from a
 # bracket widened by k node steps. NaN otherwise (the merge drops all-NaN columns).
-_MARCS_ATM_KEYS = ("marcs_teff", "marcs_logg", "marcs_turb", "marcs_interp")
+_MARCS_ATM_KEYS = ("marcs_teff", "marcs_logg", "marcs_turb", "marcs_interp", "nlte_lte_fallback")
+# nlte_lte_fallback (stored with the atmosphere columns, as another per-row synthesis output): NaN without
+# per-star NLTE departures; else a bitmask over the row's NLTE species in config order (nlte_ascii_departure_species),
+# bit i set when species i had no departures for this star and was computed in LTE (missing_departures='lte').
 
 _MARCS_MODEL_RE = re.compile(
     r"_z([+\-]\d+\.\d+)_a([+\-]\d+\.\d+)_c([+\-]\d+\.\d+)_n([+\-]\d+\.\d+)_o([+\-]\d+\.\d+)"
@@ -1648,8 +1656,13 @@ def _resolve_nlte_ascii_runtime_info(
     params: Mapping[str, Any],
     config: TurbospectrumConfig,
     model_input_path: str,
+    atm_bracket: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Pick each NLTE species' departure file for this row and write the species map.
+
+    On a MARCS node (``atm_bracket`` None, or on a node) the departure file of that model is used. For an
+    interpolated atmosphere the 8 bracket corners' departures are interpolated with the atmosphere's
+    trilinear weights (:func:`interpolate_bracket_departures`).
 
     Returns None when the row has no NLTE ASCII selector. Otherwise a dict with
     ``nlte_info_file`` (the species map for bsyn) and ``species_info``, one dict
@@ -1669,57 +1682,143 @@ def _resolve_nlte_ascii_runtime_info(
     )
     species_info: List[Dict[str, Any]] = []
     overrides = []
+    lte_species: List[str] = []
+    # With atmosphere interpolation, departures always go through the bracket scheme; on a node the
+    # "bracket" is that one model with weight 1, so the abundance is still interpolated.
+    interpolated = atm_bracket is not None
+    if interpolated and atm_bracket.get("node_path"):
+        node = str(atm_bracket["node_path"])
+        corner_paths = [node] * 8
+        weights = [1.0] + [0.0] * 7
+        corner_feh = [float(params["feh"])] * 8
+        star = {"feh": float(params["feh"])}
+        model_log_tau = read_marcs_log_tau5(node)
+    elif interpolated:
+        corner_paths = [str(p) for p in atm_bracket["paths"]]
+        star = {"teff": float(params["teff"]), "logg": float(params["logg"]), "feh": float(params["feh"])}
+        frac = {}
+        for axis in ("teff", "logg", "feh"):
+            lo, hi = (float(v) for v in atm_bracket[axis])
+            frac[axis] = 0.0 if hi == lo else (star[axis] - lo) / (hi - lo)
+        # Corner order of find_interpolation_bracket / interpol_modeles: Teff-major, then logg, then [Fe/H].
+        weights, corner_feh = [], []
+        for it in (0, 1):
+            for ig in (0, 1):
+                for iz in (0, 1):
+                    weights.append((frac["teff"] if it else 1 - frac["teff"])
+                                   * (frac["logg"] if ig else 1 - frac["logg"])
+                                   * (frac["feh"] if iz else 1 - frac["feh"]))
+                    corner_feh.append(float(atm_bracket["feh"][iz]))
+        model_log_tau = read_interpolated_model_log_tau(str(model_input_path))
+    if interpolated:
+        corner_stems = [os.path.splitext(os.path.basename(p))[0] for p in corner_paths]
     for selector in selectors:
         target_abundance, abundance_column = resolve_absolute_abundance(params, selector)
-        selected_candidate = select_departure_file(
-            directory=selector.directory,
-            model_stem=model_stem,
-            abundance=target_abundance,
-            match=selector.match,
-        )
-        departure_for_bsyn, tau_offset_dex = align_departure_tau(
-            selected_candidate.path,
-            str(model_input_path),
-            tolerance_dex=config.nlte_tau_tolerance_dex,
-            output_root=tmp_root,
-        )
-        if departure_for_bsyn != selected_candidate.path:
-            logging.getLogger("turbospectrum").warning(
-                "NLTE departures %s: depth scale differs from %s by up to %.1e dex; relabelled with the "
-                "model's log tau5 (turbospectrum.nlte.tau_tolerance_dex=%g)",
-                os.path.basename(selected_candidate.path), os.path.basename(str(model_input_path)),
-                tau_offset_dex, config.nlte_tau_tolerance_dex,
-            )
-        tau_relabelled = departure_for_bsyn != selected_candidate.path
-        file_abundance = float(read_departure_file_abundance(selected_candidate.path))
-        applied_abundance = file_abundance
-        if selector.abundance_tolerance is not None:
-            offset = abs(file_abundance - float(target_abundance))
-            if offset > selector.abundance_tolerance + 1e-9:
-                raise ValueError(
-                    f"{selector.species}: nearest departure file {os.path.basename(selected_candidate.path)} has "
-                    f"A={file_abundance:+0.3f}, {offset:.3f} dex from the star's {float(target_abundance):+0.3f}, "
-                    f"beyond abundance_tolerance={selector.abundance_tolerance:g}"
+        try:
+            if interpolated:
+                applied = round(float(target_abundance), 3)
+                departure_for_bsyn, corners = interpolate_bracket_departures(
+                    selector=selector,
+                    corner_stems=corner_stems,
+                    corner_feh=corner_feh,
+                    weights=weights,
+                    target_abundance=applied,
+                    star_feh=star["feh"],
+                    model_log_tau=model_log_tau,
+                    output_root=tmp_root,
+                    name=f"{selector.species}_{model_stem}"[:120],
+                    corner_model_paths=corner_paths,
+                    tau_tolerance_dex=config.nlte_tau_tolerance_dex,
                 )
-            applied_abundance = float(target_abundance)
-            # bsyn insists the file's abundance equals the star's (to 1e-4 dex): hand it a copy that says so.
-            departure_for_bsyn = relabel_departure_abundance(
-                departure_for_bsyn, applied_abundance, output_root=tmp_root
+                overrides.append((selector, departure_for_bsyn))
+                species_info.append({
+                    "mode": "nlte",
+                    "departure_file": departure_for_bsyn,
+                    "target_abundance": float(target_abundance),
+                    "matched_abundance": float(target_abundance),
+                    "departure_file_abundance": applied,
+                    "applied_abundance": applied,
+                    "abundance_column": abundance_column,
+                    "species": selector.species,
+                    "model_stem": model_stem,
+                    "tau_offset_dex": 0.0,
+                    "tau_relabelled": False,
+                    "abundance_relabelled": False,
+                    "bracket_corners": corners,
+                })
+                continue
+            selected_candidate = select_departure_file(
+                directory=selector.directory,
+                model_stem=model_stem,
+                abundance=target_abundance,
+                match=selector.match,
             )
-        overrides.append((selector, departure_for_bsyn))
-        species_info.append({
-            "departure_file": selected_candidate.path,
-            "target_abundance": float(target_abundance),
-            "matched_abundance": float(selected_candidate.abundance),
-            "departure_file_abundance": file_abundance,
-            "applied_abundance": applied_abundance,
-            "abundance_column": abundance_column,
-            "species": selector.species,
-            "model_stem": model_stem,
-            "tau_offset_dex": float(tau_offset_dex),
-            "tau_relabelled": tau_relabelled,
-            "abundance_relabelled": abs(applied_abundance - file_abundance) > 1e-6,
-        })
+            departure_for_bsyn, tau_offset_dex = align_departure_tau(
+                selected_candidate.path,
+                str(model_input_path),
+                tolerance_dex=config.nlte_tau_tolerance_dex,
+                output_root=tmp_root,
+            )
+            if departure_for_bsyn != selected_candidate.path:
+                logging.getLogger("turbospectrum").warning(
+                    "NLTE departures %s: depth scale differs from %s by up to %.1e dex; relabelled with the "
+                    "model's log tau5 (turbospectrum.nlte.tau_tolerance_dex=%g)",
+                    os.path.basename(selected_candidate.path), os.path.basename(str(model_input_path)),
+                    tau_offset_dex, config.nlte_tau_tolerance_dex,
+                )
+            tau_relabelled = departure_for_bsyn != selected_candidate.path
+            file_abundance = float(read_departure_file_abundance(selected_candidate.path))
+            applied_abundance = file_abundance
+            if selector.abundance_tolerance is not None:
+                offset = abs(file_abundance - float(target_abundance))
+                if offset > selector.abundance_tolerance + 1e-9:
+                    raise ValueError(
+                        f"{selector.species}: nearest departure file {os.path.basename(selected_candidate.path)} has "
+                        f"A={file_abundance:+0.3f}, {offset:.3f} dex from the star's {float(target_abundance):+0.3f}, "
+                        f"beyond abundance_tolerance={selector.abundance_tolerance:g}"
+                    )
+                # Rounded as bsyn is handed it ('+0.3f'), so the file label matches to 1e-4 dex.
+                applied_abundance = round(float(target_abundance), 3)
+                # bsyn insists the file's abundance equals the star's (to 1e-4 dex): hand it a copy that says so.
+                departure_for_bsyn = relabel_departure_abundance(
+                    departure_for_bsyn, applied_abundance, output_root=tmp_root
+                )
+            overrides.append((selector, departure_for_bsyn))
+            species_info.append({
+                "mode": "nlte",
+                "departure_file": selected_candidate.path,
+                "target_abundance": float(target_abundance),
+                "matched_abundance": float(selected_candidate.abundance),
+                "departure_file_abundance": file_abundance,
+                "applied_abundance": applied_abundance,
+                "abundance_column": abundance_column,
+                "species": selector.species,
+                "model_stem": model_stem,
+                "tau_offset_dex": float(tau_offset_dex),
+                "tau_relabelled": tau_relabelled,
+                "abundance_relabelled": abs(applied_abundance - file_abundance) > 1e-6,
+            })
+        except DeparturesNotFound as exc:
+            if selector.missing_departures != "lte":
+                raise
+            # A hole in the departure grid: this species is LTE for this star (flagged in nlte_lte_fallback).
+            lte_species.append(selector.species)
+            logging.getLogger("turbospectrum").warning("NLTE %s computed in LTE for this star: %s", selector.species, exc)
+            species_info.append({
+                "mode": "lte",
+                "fallback_reason": str(exc),
+                "departure_file": "",
+                "target_abundance": float(target_abundance),
+                "matched_abundance": float("nan"),
+                "departure_file_abundance": float("nan"),
+                "applied_abundance": float(target_abundance),
+                "abundance_column": abundance_column,
+                "species": selector.species,
+                "model_stem": model_stem,
+                "tau_offset_dex": float("nan"),
+                "tau_relabelled": False,
+                "abundance_relabelled": False,
+            })
 
     base_nlte_info_file = os.path.abspath(
         str(
@@ -1732,8 +1831,11 @@ def _resolve_nlte_ascii_runtime_info(
         base_info_path=base_nlte_info_file,
         overrides=overrides,
         output_root=tmp_root,
+        lte_species=lte_species,
     )
-    return {**species_info[0], "nlte_info_file": runtime_nlte_info_file, "species_info": species_info}
+    lte_fallback = sum(1 << i for i, item in enumerate(species_info) if item["mode"] == "lte")
+    return {**species_info[0], "nlte_info_file": runtime_nlte_info_file, "species_info": species_info,
+            "lte_fallback": lte_fallback}
 
 
 def _nlte_ascii_result_fields(info: Mapping[str, Any]) -> Dict[str, str]:
@@ -1750,6 +1852,7 @@ def _nlte_ascii_result_fields(info: Mapping[str, Any]) -> Dict[str, str]:
         "nlte_ascii_departure_file_abundance": join(lambda i: f"{i['departure_file_abundance']:+0.3f}"),
         "nlte_ascii_applied_abundance": join(lambda i: f"{i['applied_abundance']:+0.3f}"),
         "nlte_ascii_species": join(lambda i: str(i["species"])),
+        "nlte_ascii_mode": join(lambda i: str(i.get("mode", "nlte"))),
         "nlte_ascii_abundance_column": join(lambda i: str(i["abundance_column"])),
         "nlte_ascii_tau_relabelled": join(lambda i: "1" if i.get("tau_relabelled") else "0"),
         "nlte_ascii_tau_offset_dex": join(lambda i: f"{i.get('tau_offset_dex', float('nan')):.2e}"),
@@ -2376,6 +2479,9 @@ def run_single_synthesis(args):
             "marcs_interp": 0.0 if atm_bracket["node_path"] else 1.0 + atm_bracket["widen"],
         }
 
+    # Not an atmosphere property: filled in once the NLTE departures are resolved (NaN without them).
+    marcs_atm.setdefault("nlte_lte_fallback", float("nan"))
+
     if config.atmosphere_max_snap and atm_bracket is None:
         snap_problems = atmosphere_snap_violations(
             {"teff": teff, "logg": logg, "feh": feh},
@@ -2424,6 +2530,7 @@ def run_single_synthesis(args):
                 params=params,
                 config=config,
                 model_input_path=model_input_path,
+                atm_bracket=atm_bracket,
             )
         except Exception as exc:
             return build_result(
@@ -2431,9 +2538,19 @@ def run_single_synthesis(args):
                 f"NLTE ASCII departure selection failed: {exc}",
                 log_path=log_file,
             )
+        if nlte_ascii_info is None and atm_bracket is not None and not atm_bracket.get("node_path"):
+            return build_result(
+                "error",
+                "NLTE on an interpolated atmosphere needs per-star departures (nlte_ascii_departures); "
+                "a fixed departure file belongs to one MARCS model",
+                log_path=log_file,
+            )
         if nlte_ascii_info is not None:
             nlte_info_file_for_run = str(nlte_ascii_info["nlte_info_file"])
+            marcs_atm["nlte_lte_fallback"] = float(nlte_ascii_info.get("lte_fallback", 0))
             for item in nlte_ascii_info["species_info"]:
+                if item.get("mode") == "lte":
+                    continue  # bsyn's own abundance for it, as for any LTE species
                 runtime_abundances[_normalize_abundance_key(item["species"])] = (
                     f"{item['applied_abundance']:+0.3f}"
                 )
@@ -2498,6 +2615,12 @@ def run_single_synthesis(args):
                 f"model_stem={item['model_stem']} "
                 f"file={item['departure_file']}\n"
             )
+            for corner in item.get("bracket_corners", []):
+                log.write(
+                    f"  interpolated from corner {corner['model_stem']} weight={corner['weight']:.4f} "
+                    f"A={corner['abundance']:+0.3f} files="
+                    + ", ".join(f"{os.path.basename(p)}x{w:.3f}" for p, w in corner["files"]) + "\n"
+                )
             abundance_delta = abs(float(item["applied_abundance"]) - float(item["target_abundance"]))
             if abundance_delta > 0.25:
                 log.write(

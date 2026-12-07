@@ -252,8 +252,8 @@ python3 scripts/fetch_nlte_departures.py Fe --teff 4500:6500 --logg 2:5 --feh=-2
 # 2. In your pipeline config: grid.synthesis.calculation_mode = "NLTE", plus
 #    "nlte_ascii_departures": {"directory": "input_files/nlte_data/ascii/Fe", "species": "Fe",
 #                              "abundance_column": "feh", "abundance_scale": "relative", "match": "nearest"}
-#    The Fe model atom and species map ship in DATA/. NLTE grids sit on MARCS nodes
-#    (atmosphere interpolation is not supported with NLTE).
+#    The Fe model atom and species map ship in DATA/. With model_atmosphere.selection = "interpolate"
+#    the departures are interpolated too (see "NLTE on interpolated atmospheres" below).
 
 # 3. Check, then run
 python3 scripts/validate_nlte_config.py --config configs/pipeline/my_nlte.json
@@ -295,6 +295,44 @@ tolerance counts as a match and the star keeps its own abundance; a file further
 10⁻⁴ dex, so it is handed a cached copy whose abundance line is set to the star's value. The departure coefficients
 are unchanged, and the source file is never modified. The output's `nlte_ascii_departure_file_abundance` and
 `nlte_ascii_applied_abundance` columns record both values.
+
+#### NLTE on interpolated atmospheres
+
+With `turbospectrum.model_atmosphere.selection: "interpolate"` each star gets an atmosphere interpolated between
+the 8 MARCS models around it, and the departure coefficients are interpolated to match. The scheme is that of
+`interpolator/interpol_modeles_nlte.f`, from the Turbospectrum authors. The 8 corner models' departures are
+combined depth by depth with the same trilinear (Teff, log g, [Fe/H]) weights as the atmosphere, then written on
+the interpolated model's depth scale and labelled with the star's abundance. It works on the ASCII files from
+`fetch_nlte_departures.py`; fetch every corner model a grid can use, not just the nodes.
+
+There is one difference from that program. It takes each corner's departure record nearest in abundance; here a
+corner's departures are interpolated linearly between the two grid abundances around the one needed. A star
+sitting exactly on a node goes through the same path, with that model at weight 1. An entry's
+`bracket_abundance` chooses the abundance each corner is taken at:
+
+- `"absolute"` (default): the star's own A(X) at every corner. The grid must cover it at each corner, within
+  `abundance_tolerance` of its range; otherwise that star fails with a message saying so. Use this for grids with
+  several abundances per model (Ca: [Ca/Fe] -1..+1 in 0.1 dex).
+- `"scaled"`: A(X) + ([Fe/H]_corner - [Fe/H]_star), the star's [X/Fe] at every corner. The corner-weighted mean is
+  still the star's A(X). Use this for grids with one abundance per model, such as Fe, which has one file per
+  model at 7.50 + [Fe/H]; combine it with `abundance_tolerance` for the 7.50 vs 7.51 solar scale.
+
+Corners with zero weight (a star on a bracket face) need no departures, so a hole in the grid there does no harm.
+A used corner without departures fails the star, unless the entry sets `missing_departures` (below). So does a
+corner whose departure depth scale differs from its model's by more than `turbospectrum.nlte.tau_tolerance_dex`.
+
+#### Holes in a departure grid: `missing_departures`
+
+Published grids have holes, models whose NLTE run did not converge (the Fe grid lacks some very metal-poor
+models, for example). By default (`"error"`) a star that needs departures the grid does not have fails. With
+`"missing_departures": "lte"` on an entry, that element is computed in LTE for that star instead; its other
+elements stay in NLTE. This covers a model with no files at all, a requested abundance the model lacks (exact
+match) and a used bracket corner without files. An abundance outside a model's range under `bracket_abundance:
+"absolute"` is still an error, since that is a mismatch between grid and config rather than a hole.
+
+Every NLTE star records which elements fell back, in the stored column `nlte_lte_fallback`: a bitmask over the
+row's NLTE elements in config order (bit 0 = first entry), so 0 means fully NLTE and, for `[Ca, Fe]`, 2 means Fe
+was LTE. The column is absent from LTE runs. Filter or weight on it before training.
 
 #### Depth-scale tolerance: `turbospectrum.nlte.tau_tolerance_dex` (default **0.001 dex**, on unless you change it)
 
@@ -734,7 +772,7 @@ All tests are self-contained, use temporary directories, and require no external
 | Continuum reconstruction         | `test_spectrum_reconstruction.py`                            |
 | Flux/Intensity mode extraction   | `test_spectrum_reconstruction.py`                            |
 | Flux metadata inference          | `test_spectrum_reconstruction.py`                            |
-| NLTE departure handling (ASCII)  | `test_nlte_ascii_departures.py`, `test_nlte_multi_species.py` |
+| NLTE departure handling (ASCII)  | `test_nlte_ascii_departures.py`, `test_nlte_multi_species.py`, `test_nlte_interpolated_atmospheres.py` |
 | Shard merging                    | `test_merge_spectra_shards.py`                               |
 | Dataset validation               | `test_validate_dataset.py`                                   |
 | Shard completeness checking      | `test_validate_dataset.py`                                   |

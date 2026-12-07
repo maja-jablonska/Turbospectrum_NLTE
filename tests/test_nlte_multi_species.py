@@ -231,3 +231,49 @@ def test_single_species_tolerance_column_is_float(setup):
     assert columns["nlte_ascii_abundance_tolerance"].dtype == np.float64
     row = {k: v[0] for k, v in columns.items()}
     assert selector_from_row(row).abundance_tolerance == pytest.approx(0.02)
+
+
+def _without_fe_files(setup):
+    for f in os.listdir(setup["fe_dir"]):
+        os.remove(os.path.join(setup["fe_dir"], f))
+
+
+def test_missing_departures_fail_the_star_by_default(setup):
+    _without_fe_files(setup)
+    with pytest.raises(FileNotFoundError, match="No NLTE ASCII departure files"):
+        _runtime(setup, setup["cfg"])
+
+
+def test_missing_departures_lte_computes_that_species_in_lte(setup):
+    _without_fe_files(setup)
+    cfg = [setup["cfg"][0], dict(setup["cfg"][1], missing_departures="lte")]
+    info = _runtime(setup, cfg)
+    ca, fe = info["species_info"]
+    assert ca["mode"] == "nlte" and fe["mode"] == "lte"
+    assert info["lte_fallback"] == 2  # bit 1: Fe, the second species
+    _, _, entries = parse_nlte_info_file(info["nlte_info_file"])
+    by_z = {e.atomic_number: e for e in entries}
+    assert by_z[20].nlte_flag == "nlte" and 26 not in by_z  # Fe not in the base map: bsyn's default, LTE
+    fields = _nlte_ascii_result_fields(info)
+    assert fields["nlte_ascii_mode"] == "nlte;lte"
+
+
+def test_missing_departures_lte_overrides_an_nlte_entry_in_the_base_map(setup):
+    _without_fe_files(setup)
+    for f in os.listdir(setup["ca_dir"]):
+        os.remove(os.path.join(setup["ca_dir"], f))
+    cfg = [dict(setup["cfg"][0], missing_departures="lte"), dict(setup["cfg"][1], missing_departures="lte")]
+    info = _runtime(setup, cfg)
+    assert info["lte_fallback"] == 3
+    _, _, entries = parse_nlte_info_file(info["nlte_info_file"])
+    assert {e.atomic_number: e.nlte_flag for e in entries} == {20: "lte"}
+
+
+def test_missing_departures_option_round_trips_and_is_validated(setup):
+    cfg = [setup["cfg"][0], dict(setup["cfg"][1], missing_departures="lte")]
+    selectors = normalize_nlte_ascii_selectors(cfg)
+    assert [s.missing_departures for s in selectors] == ["error", "lte"]
+    row = {k: v[0] for k, v in build_nlte_ascii_selector_columns(1, selectors).items()}
+    assert selectors_from_row(row) == selectors
+    with pytest.raises(ValueError, match="missing_departures"):
+        normalize_nlte_ascii_selectors([dict(setup["cfg"][0], missing_departures="skip")])

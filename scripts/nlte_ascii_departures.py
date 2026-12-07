@@ -20,6 +20,8 @@ NLTE_ASCII_CONTROL_KEYS = (
     "nlte_ascii_match",
     "nlte_ascii_model_atom",
     "nlte_ascii_abundance_tolerance",
+    "nlte_ascii_bracket_abundance",
+    "nlte_ascii_missing_departures",
 )
 
 # Several NLTE species per run are stored in the same per-row columns, their
@@ -355,6 +357,160 @@ def relabel_departure_abundance(path: str, abundance: float, *, output_root: str
     return target
 
 
+def read_departure_ascii(path: str) -> tuple[float, np.ndarray, np.ndarray]:
+    """(abundance, log tau [ndep], departure coefficients [ndep, nlev]) of a TS ASCII departure file."""
+    resolved = _as_abspath(path)
+    tokens: list[str] = []
+    with open(resolved, "r", encoding="utf-8", errors="replace") as handle:
+        for raw in handle:
+            stripped = raw.strip()
+            if stripped and not stripped.startswith(("#", "!")):
+                tokens.extend(stripped.split())
+    try:
+        abundance = float(tokens[0])
+        ndep, nlev = int(float(tokens[1])), int(float(tokens[2]))
+        values = np.array(tokens[3:], dtype=np.float64)
+    except (IndexError, ValueError) as exc:
+        raise ValueError(f"unreadable departure file {resolved}: {exc}") from None
+    if values.size != ndep * (nlev + 1):
+        raise ValueError(f"departure file {resolved}: expected {ndep} depths x (1 + {nlev} levels), got {values.size} values")
+    return abundance, values[:ndep], values[ndep:].reshape(ndep, nlev)
+
+
+def read_interpolated_model_log_tau(model_path: str) -> list[str]:
+    """log tau5000 column (as written) of a model made by interpol_modeles ('ppINTERPOL'/'spINTERPOL')."""
+    with open(model_path, "r", encoding="utf-8", errors="replace") as handle:
+        header = handle.readline().split()
+        ndep = int(header[1])
+        out = [handle.readline().split()[0] for _ in range(ndep)]
+    if len(out) != ndep or not all(out):
+        raise ValueError(f"interpolated model {model_path}: expected {ndep} depth lines")
+    return out
+
+
+def _corner_departures(
+    candidates: Sequence[DepartureCandidate],
+    abundance: float,
+    *,
+    tolerance: float | None,
+    label: str,
+) -> tuple[np.ndarray, list[tuple[str, float]]]:
+    """Departures of one corner model at ``abundance``: linear between the two grid abundances around it.
+
+    Outside the corner's abundance range the nearest edge is accepted only within ``tolerance``.
+    Returns (coefficients [ndep, nlev], log tau of the files [ndep], [(file, weight), ...]).
+    """
+    grid = sorted(candidates, key=lambda c: c.abundance)
+    lo, hi = grid[0].abundance, grid[-1].abundance
+    if abundance < lo - 1e-6 or abundance > hi + 1e-6:
+        edge = grid[0] if abundance < lo else grid[-1]
+        off = abs(edge.abundance - abundance)
+        if tolerance is None or off > tolerance + 1e-9:
+            raise ValueError(
+                f"{label}: departures cover A={lo:+.3f}..{hi:+.3f}, not the needed {abundance:+.3f} "
+                f"({off:.3f} dex beyond; abundance_tolerance={tolerance}). For a grid with one abundance per "
+                "model use bracket_abundance='scaled'."
+            )
+        parts = [(edge.path, 1.0)]
+    else:
+        below = max((c for c in grid if c.abundance <= abundance + 1e-6), key=lambda c: c.abundance)
+        above = min((c for c in grid if c.abundance >= abundance - 1e-6), key=lambda c: c.abundance)
+        if above.abundance - below.abundance < 1e-9:
+            parts = [(below.path, 1.0)]
+        else:
+            u = (abundance - below.abundance) / (above.abundance - below.abundance)
+            parts = [(below.path, 1.0 - u), (above.path, u)]
+    total, tau = None, None
+    for path, weight in parts:
+        _, tau, b = read_departure_ascii(path)
+        total = weight * b if total is None else total + weight * b
+    return total, tau, parts
+
+
+def interpolate_bracket_departures(
+    *,
+    selector: NlteAsciiSelector,
+    corner_stems: Sequence[str],
+    corner_feh: Sequence[float],
+    weights: Sequence[float],
+    target_abundance: float,
+    star_feh: float,
+    model_log_tau: Sequence[str],
+    output_root: str,
+    name: str,
+    corner_model_paths: Sequence[str] | None = None,
+    tau_tolerance_dex: float | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Departure coefficients for an interpolated atmosphere, written as a TS ASCII file.
+
+    The scheme of interpolator/interpol_modeles_nlte.f: the 8 corner models' departure coefficients are
+    combined depth by depth (layer index) with the trilinear ``weights`` of the atmosphere interpolation,
+    and the result is put on the interpolated model's log tau5000 (``model_log_tau``, the strings as
+    written, so bsyn's tau check passes exactly). Unlike that program, which takes each corner's
+    nearest-abundance record, a corner's departures are interpolated linearly in abundance (see
+    ``selector.bracket_abundance`` for the abundance used at each corner). The file is labelled with
+    ``target_abundance`` (bsyn requires the label to equal the star's abundance) and cached under
+    ``output_root``; the same inputs give the same file. With ``corner_model_paths`` (MARCS files) and
+    ``tau_tolerance_dex``, each used corner's departure depth scale must match its own model's log tau5
+    within the tolerance (the check :func:`align_departure_tau` makes on a node), or ValueError.
+    Returns (path, per-corner info).
+    """
+    if len(corner_stems) != 8 or len(weights) != 8 or len(corner_feh) != 8:
+        raise ValueError("interpolate_bracket_departures needs 8 corners")
+    index = _build_departure_index(selector.directory)
+    corners: list[dict[str, Any]] = []
+    total = None
+    for stem, z_c, w in zip(corner_stems, corner_feh, weights):
+        a_c = float(target_abundance)
+        if selector.bracket_abundance == "scaled":
+            a_c += float(z_c) - float(star_feh)
+        if not w > 0.0:
+            # A corner the target does not lean on (target on that bracket face) needs no departures.
+            corners.append({"model_stem": stem, "weight": 0.0, "abundance": a_c, "files": []})
+            continue
+        candidates = index.get(stem)
+        if not candidates:
+            raise DeparturesNotFound(
+                f"{selector.species}: no departure files for bracket corner {stem} in {selector.directory}"
+            )
+        b, dep_tau, parts = _corner_departures(candidates, a_c, tolerance=selector.abundance_tolerance,
+                                               label=f"{selector.species} corner {stem}")
+        if corner_model_paths is not None and tau_tolerance_dex is not None:
+            model_tau = np.array([float(x) for x in read_marcs_log_tau5(corner_model_paths[len(corners)])])
+            if model_tau.shape != dep_tau.shape or np.max(np.abs(model_tau - dep_tau)) > tau_tolerance_dex:
+                worst = float(np.max(np.abs(model_tau - dep_tau))) if model_tau.shape == dep_tau.shape else float("inf")
+                raise ValueError(
+                    f"{selector.species}: departures for corner {stem} are on another depth scale than its model "
+                    f"(|delta log tau5| up to {worst:.2e} dex > turbospectrum.nlte.tau_tolerance_dex={tau_tolerance_dex:g})"
+                )
+        if total is not None and b.shape != total.shape:
+            raise ValueError(f"{selector.species}: corner {stem} has {b.shape} departures, others {total.shape}")
+        corners.append({"model_stem": stem, "weight": float(w), "abundance": a_c, "files": parts})
+        total = w * b if total is None else total + w * b
+    if total is None:
+        raise ValueError(f"{selector.species}: all bracket weights are zero")
+    if total.shape[0] != len(model_log_tau):
+        raise ValueError(
+            f"{selector.species}: departures have {total.shape[0]} depths, the interpolated model {len(model_log_tau)}"
+        )
+    label = round(float(target_abundance), 3)
+    key = "|".join([selector.species, f"{label:.3f}", ",".join(model_log_tau)] + [
+        f"{p}:{c['weight'] * pw:.12g}" for c in corners for p, pw in c["files"]])
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    target = os.path.join(_as_abspath(output_root), "nlte_interpolated", digest, f"{name}_abu{label:+.3f}.dat")
+    if not os.path.isfile(target):
+        lines = ["# parameter 1.0 1.0\n"] * 8  # bsyn reads exactly eight header lines
+        lines += [f"{label:.4f}\n", f"{total.shape[0]}\n", f"{total.shape[1]}\n"]
+        lines += [f" {t}\n" for t in model_log_tau]
+        lines += ["  ".join(repr(float(v)) for v in row) + " \n" for row in total]
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        tmp = f"{target}.tmp-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.writelines(lines)
+        os.replace(tmp, target)
+    return target, corners
+
+
 def _find_row_value(row_values: Mapping[str, Any], requested_key: str) -> Any:
     if requested_key in row_values:
         return row_values[requested_key]
@@ -384,6 +540,10 @@ def _canonical_species_symbol(raw_value: Any) -> str:
     return symbol
 
 
+class DeparturesNotFound(FileNotFoundError):
+    """The departure grid has nothing for this model (or abundance): a hole, not a configuration error."""
+
+
 @dataclasses.dataclass(frozen=True)
 class NlteAsciiSelector:
     directory: str
@@ -399,6 +559,16 @@ class NlteAsciiSelector:
     # behaviour). A value (dex): files within it of the star's abundance are a
     # match and the star keeps its own abundance; anything further is an error.
     abundance_tolerance: float | None = None
+    # Interpolated atmospheres only: the abundance each of the 8 corner models'
+    # departures is taken at. "absolute": the star's own A(X) at every corner
+    # (the departure grid must cover it there; abundances in between are
+    # interpolated linearly). "scaled": A(X) + ([Fe/H]_corner - [Fe/H]_star),
+    # i.e. the star's [X/Fe] at every corner -- for grids with one abundance per
+    # model (the Fe grid). Either way the corner-weighted mean is the star's A(X).
+    bracket_abundance: str = "absolute"
+    # What a star gets when the grid has no departures for its model (a hole, e.g. an unconverged NLTE
+    # model): "error" fails the star; "lte" computes this species in LTE for that star and flags it.
+    missing_departures: str = "error"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -428,6 +598,8 @@ def normalize_nlte_ascii_selector(
     match: Any = None,
     model_atom: Any = None,
     abundance_tolerance: Any = None,
+    bracket_abundance: Any = None,
+    missing_departures: Any = None,
     base_dir: Any = None,
 ) -> NlteAsciiSelector | None:
     raw_directory = str(directory if directory is not None else "").strip()
@@ -469,6 +641,14 @@ def normalize_nlte_ascii_selector(
         if not (tolerance_value >= 0.0):
             raise ValueError(f"nlte_ascii abundance_tolerance must be >= 0, got {abundance_tolerance!r}")
 
+    bracket_text = str(bracket_abundance if bracket_abundance is not None else "absolute").strip().lower() or "absolute"
+    if bracket_text not in {"absolute", "scaled"}:
+        raise ValueError(f"nlte_ascii bracket_abundance must be 'absolute' or 'scaled', got {bracket_abundance!r}")
+
+    missing_text = str(missing_departures if missing_departures is not None else "error").strip().lower() or "error"
+    if missing_text not in {"error", "lte"}:
+        raise ValueError(f"nlte_ascii missing_departures must be 'error' or 'lte', got {missing_departures!r}")
+
     solar_value: float | None
     if solar_abundance in (None, "", "auto"):
         solar_value = None
@@ -492,6 +672,8 @@ def normalize_nlte_ascii_selector(
         match=match_text,
         model_atom=model_atom_path,
         abundance_tolerance=tolerance_value,
+        bracket_abundance=bracket_text,
+        missing_departures=missing_text,
     )
 
 
@@ -501,7 +683,8 @@ def normalize_nlte_ascii_selectors(cfg: Any, *, base_dir: Any = None) -> list[Nl
     ``cfg`` is one mapping (one NLTE species, the original form) or a list of
     mappings, one per species, each with the keys of the single form
     (``directory``, ``species``, ``abundance_column``, ``abundance_scale``,
-    ``solar_abundance``, ``match``, optional ``model_atom``). Entries without a
+    ``solar_abundance``, ``match``, optional ``model_atom``, ``abundance_tolerance``
+    ``bracket_abundance`` and ``missing_departures``). Entries without a
     directory are skipped; a species listed twice is an error.
     """
     if cfg is None:
@@ -520,6 +703,8 @@ def normalize_nlte_ascii_selectors(cfg: Any, *, base_dir: Any = None) -> list[Nl
             match=item.get("match"),
             model_atom=item.get("model_atom"),
             abundance_tolerance=item.get("abundance_tolerance"),
+            bracket_abundance=item.get("bracket_abundance"),
+            missing_departures=item.get("missing_departures"),
             base_dir=base_dir,
         )
         if selector is not None:
@@ -557,6 +742,8 @@ def build_nlte_ascii_selector_columns(
             "nlte_ascii_abundance_tolerance": join(
                 "none" if s.abundance_tolerance is None else repr(float(s.abundance_tolerance)) for s in selectors
             ),
+            "nlte_ascii_bracket_abundance": join(s.bracket_abundance for s in selectors),
+            "nlte_ascii_missing_departures": join(s.missing_departures for s in selectors),
         }
         return {name: np.full(row_count, value, dtype=object) for name, value in values.items()}
 
@@ -577,6 +764,10 @@ def build_nlte_ascii_selector_columns(
         columns["nlte_ascii_model_atom"] = np.full(row_count, selector.model_atom, dtype=object)
     if selector.abundance_tolerance is not None:
         columns["nlte_ascii_abundance_tolerance"] = np.full(row_count, selector.abundance_tolerance, dtype=np.float64)
+    if selector.bracket_abundance != "absolute":
+        columns["nlte_ascii_bracket_abundance"] = np.full(row_count, selector.bracket_abundance, dtype=object)
+    if selector.missing_departures != "error":
+        columns["nlte_ascii_missing_departures"] = np.full(row_count, selector.missing_departures, dtype=object)
     return columns
 
 
@@ -623,6 +814,8 @@ def selectors_from_row(row_values: Mapping[str, Any]) -> list[NlteAsciiSelector]
                 "match": part("nlte_ascii_match", i),
                 "model_atom": part("nlte_ascii_model_atom", i),
                 "abundance_tolerance": part("nlte_ascii_abundance_tolerance", i),
+                "bracket_abundance": part("nlte_ascii_bracket_abundance", i),
+                "missing_departures": part("nlte_ascii_missing_departures", i),
             }
             for i in range(count)
         ]
@@ -697,7 +890,7 @@ def select_departure_file(
     candidates = index.get(model_stem)
     if not candidates:
         available = ", ".join(sorted(index.keys())[:3])
-        raise FileNotFoundError(
+        raise DeparturesNotFound(
             f"No NLTE ASCII departure files were found for model stem {model_stem!r} in {directory}. "
             f"Example stems present: {available or '<none>'}"
         )
@@ -705,7 +898,7 @@ def select_departure_file(
     ranked = sorted(candidates, key=lambda item: (abs(item.abundance - abundance), item.abundance, item.path))
     best = ranked[0]
     if match == "exact" and abs(best.abundance - abundance) > _RELATIVE_FLOAT_TOL:
-        raise FileNotFoundError(
+        raise DeparturesNotFound(
             f"No exact NLTE ASCII departure file found for model stem {model_stem!r} at abundance {abundance:+0.3f} "
             f"in {directory}"
         )
@@ -884,8 +1077,12 @@ def materialize_nlte_info_with_departure_overrides(
     base_info_path: str,
     overrides: Sequence[tuple[NlteAsciiSelector, str]],
     output_root: str,
+    lte_species: Sequence[str] = (),
 ) -> str:
     """Write a species map that puts every override species in NLTE.
+
+    Species in ``lte_species`` (symbols) are set to ``'lte'`` if the base map lists them: a star whose
+    grid has no departures for that species (``missing_departures='lte'``) gets it in LTE.
 
     Each ``(selector, departure file)`` pair sets that species to ``'nlte'``
     with the given ASCII departure file (copied into the cache, so bsyn does not
@@ -909,7 +1106,10 @@ def materialize_nlte_info_with_departure_overrides(
             resolved_departure,
             _target_departure_cache_name(resolved_departure, atomic_number=z),
         )
-    if not targets:
+    lte_z = {PERIODIC_TABLE[_normalize_key(sp)] for sp in lte_species}
+    if lte_z & set(targets):
+        raise ValueError("a species cannot be both NLTE and LTE")
+    if not targets and not lte_z:
         raise ValueError("no NLTE departure overrides given")
 
     key = "|".join(
@@ -920,6 +1120,8 @@ def materialize_nlte_info_with_departure_overrides(
         # Keep the cache key of the one-species form unchanged.
         sel, dep, _ = next(iter(targets.values()))
         key = f"{sel.species}|{dep}"
+    if lte_z:
+        key += "|lte:" + ",".join(str(z) for z in sorted(lte_z))
     digest = hashlib.sha256(f"{resolved_base}|{key}".encode("utf-8")).hexdigest()[:16]
     target_root = os.path.join(_as_abspath(output_root), "nlte_ascii_info_cache", digest)
     info_path = os.path.join(target_root, "SPECIES_LTE_NLTE.dat")
@@ -957,6 +1159,9 @@ def materialize_nlte_info_with_departure_overrides(
         original_departure_name = str(entry.departure_file).strip()
         rewritten = entry
         source_path = ""
+        if entry.atomic_number in lte_z:
+            rewritten_entries.append(dataclasses.replace(entry, nlte_flag="lte"))
+            continue
         if entry.atomic_number in targets:
             found.add(entry.atomic_number)
             _, source_path, cache_name = targets[entry.atomic_number]
