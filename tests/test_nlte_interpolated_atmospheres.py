@@ -210,3 +210,45 @@ def test_runtime_interpolates_departures_for_an_interpolated_atmosphere(grid):
     assert [c["weight"] for c in item["bracket_corners"]] == [1.0] + [0.0] * 7
     _, _, b = read_departure_ascii(item["departure_file"])
     np.testing.assert_allclose(b, expected(5000.0, 4.0, -1.0, 6.05), rtol=1e-12)
+
+
+
+def test_corner_out_of_range_falls_back_to_lte_when_allowed(grid):
+    """A used corner whose abundances stop short of the needed one is a grid edge: an error by default,
+    LTE with the flag set under missing_departures='lte'."""
+    atoms, dep = grid / "atoms", grid / "dep"
+    atoms.mkdir(); dep.mkdir()
+    (atoms / "atom.ca105b").write_text("ca atom\n")
+    info_file = grid / "SPECIES_LTE_NLTE_Ca.dat"
+    info_file.write_text(
+        "# path for model atom files     ! don't change this line !\n"
+        f"{atoms}/\n#\n"
+        "# path for departure files      ! don't change this line !\n"
+        f"{dep}/\n#\n"
+        "# atomic (N)LTE setup\n"
+        "20\t'Ca'\t'nlte'\t'atom.ca105b'\t'none'\t'ascii'\n"
+    )
+    model = grid / "p5100.0_g+4.300_z-0.800_abcd1234.interp.mod"
+    model.write_text("'ppINTERPOL'  3    5000.  4.30 0 0.00\n"
+                     + "".join(f"{t} 5000.00 1.0000 4.0000 0.0000 1.0E+00 {t}\n" for t in MODEL_TAU))
+    for c in corners():
+        write_marcs(grid / f"{stem(*c)}.mod", ["-5.0003", "-1.0000", "1.0001"])
+    bracket = {"geom": "p", "node_path": None, "widen": 0, "teff": TEFF, "logg": LOGG, "feh": FEH,
+               "paths": [str(grid / f"{stem(*c)}.mod") for c in corners()]}
+    config = TurbospectrumConfig(project_root=str(grid), nlte=True, nlte_info_file=str(info_file),
+                                 tmp_dir=str(grid / "runtime"), atmosphere_selection="interpolate")
+
+    def run(**selector_extra):
+        sel = normalize_nlte_ascii_selectors([dict(directory=str(grid / "ca"), species="Ca", abundance_column="ca",
+                                                   abundance_scale="absolute", **selector_extra)])
+        columns = build_nlte_ascii_selector_columns(1, sel)
+        params = {"teff": 5100.0, "logg": 4.3, "feh": -0.8, "ca": 7.0, **{k: v[0] for k, v in columns.items()}}
+        return _resolve_nlte_ascii_runtime_info(params=params, config=config, model_input_path=str(model),
+                                                atm_bracket=bracket)
+
+    with pytest.raises(ValueError, match="departures cover"):
+        run()
+    info = run(missing_departures="lte")
+    assert info["species_info"][0]["mode"] == "lte" and info["lte_fallback"] == 1
+    _, _, entries = parse_nlte_info_file(info["nlte_info_file"])
+    assert [(e.atomic_number, e.nlte_flag) for e in entries] == [(20, "lte")]

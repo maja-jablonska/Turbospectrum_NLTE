@@ -149,7 +149,7 @@ DEFAULT_SOLAR_ABUNDANCE = {
     "na": 6.33,
     "mg": 7.58,
     "al": 6.48,
-    "si": 7.57,
+    "si": 7.567,
     "p": 5.48,
     "s": 7.21,
     "cl": 5.29,
@@ -166,7 +166,7 @@ DEFAULT_SOLAR_ABUNDANCE = {
     "ni": 6.25,
     "cu": 4.21,
     "zn": 4.60,
-    "sr": 2.83,
+    "sr": 2.92,
     "y": 2.21,
     "zr": 2.58,
     "ba": 2.17,
@@ -406,7 +406,7 @@ def _corner_departures(
         edge = grid[0] if abundance < lo else grid[-1]
         off = abs(edge.abundance - abundance)
         if tolerance is None or off > tolerance + 1e-9:
-            raise ValueError(
+            raise DeparturesOutOfRange(
                 f"{label}: departures cover A={lo:+.3f}..{hi:+.3f}, not the needed {abundance:+.3f} "
                 f"({off:.3f} dex beyond; abundance_tolerance={tolerance}). For a grid with one abundance per "
                 "model use bracket_abundance='scaled'."
@@ -544,6 +544,10 @@ class DeparturesNotFound(FileNotFoundError):
     """The departure grid has nothing for this model (or abundance): a hole, not a configuration error."""
 
 
+class DeparturesOutOfRange(ValueError):
+    """A bracket corner's departures stop short of the abundance needed (the grid's edge at that model)."""
+
+
 @dataclasses.dataclass(frozen=True)
 class NlteAsciiSelector:
     directory: str
@@ -566,8 +570,9 @@ class NlteAsciiSelector:
     # i.e. the star's [X/Fe] at every corner -- for grids with one abundance per
     # model (the Fe grid). Either way the corner-weighted mean is the star's A(X).
     bracket_abundance: str = "absolute"
-    # What a star gets when the grid has no departures for its model (a hole, e.g. an unconverged NLTE
-    # model): "error" fails the star; "lte" computes this species in LTE for that star and flags it.
+    # What a star gets when the grid has no departures for its model or abundance (a hole, e.g. an unconverged
+    # NLTE model, or a bracket corner whose abundances stop short of the one needed): "error" fails the star;
+    # "lte" computes this species in LTE for that star and flags it.
     missing_departures: str = "error"
 
 

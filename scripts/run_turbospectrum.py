@@ -28,6 +28,8 @@ try:
         relabel_departure_abundance,
         interpolate_bracket_departures,
         DeparturesNotFound,
+        DeparturesOutOfRange,
+        DEFAULT_SOLAR_ABUNDANCE,
         read_interpolated_model_log_tau,
         read_marcs_log_tau5,
         align_departure_tau,
@@ -44,6 +46,8 @@ except ImportError:
         relabel_departure_abundance,
         interpolate_bracket_departures,
         DeparturesNotFound,
+        DeparturesOutOfRange,
+        DEFAULT_SOLAR_ABUNDANCE,
         read_interpolated_model_log_tau,
         read_marcs_log_tau5,
         align_departure_tau,
@@ -355,6 +359,11 @@ def _normalize_config_dict(cfg_data: dict, default_project_root: str) -> dict:
     flat["grid_points"] = normalized_points
     flat["grid_points_file"] = cfg_data.get("grid_points_file", "")
 
+    # Element columns sampled as [X/Fe] (see TurbospectrumConfig.relative_abundances).
+    abundances_cfg = cfg_data.get("abundances", {}) or {}
+    if "relative" in abundances_cfg:
+        flat["relative_abundances"] = abundances_cfg["relative"]
+
     # Atmosphere selection (see TurbospectrumConfig.atmosphere_selection).
     for key in ("selection", "turb_label", "max_widen", "spherical_below_logg", "max_snap"):
         if key in model_atmosphere_cfg:
@@ -405,6 +414,15 @@ class TurbospectrumConfig:
     # {"teff": 0, "logg": 0, "feh": 0} demands an exact MARCS node. Applies to
     # the nearest-neighbour snap; interpolated atmospheres sit at the request.
     atmosphere_max_snap: Optional[Dict[str, float]] = None
+
+    # Element columns that hold [X/Fe] rather than an absolute log eps (config:
+    # turbospectrum.abundances.relative, e.g. ["ca", "mg", "si"]). bsyn gets
+    # A(X) = A(X)_sun + [Fe/H] + [X/Fe], with the Magg et al. 2022 solar values bsyn
+    # itself uses (ABUND_SOURCE magg). [X/Fe] is the element's total: for alpha
+    # elements it replaces, not adds to, the [alpha/Fe] scaling. c, n, o are
+    # always [X/Fe] (o on top of [alpha/Fe]) and need not be listed; element
+    # columns not listed stay absolute.
+    relative_abundances: Optional[List[str]] = None
 
     # Output Directories
     output_dir: str = ""
@@ -496,6 +514,7 @@ class TurbospectrumConfig:
             raise ValueError(f"atmosphere_max_widen must be >= 0, got {self.atmosphere_max_widen!r}")
         self.atmosphere_spherical_below_logg = float(self.atmosphere_spherical_below_logg)
         self.atmosphere_max_snap = normalize_max_snap(self.atmosphere_max_snap)
+        self.relative_abundances = _normalize_relative_abundances(self.relative_abundances)
         self.nlte_tau_tolerance_dex = float(self.nlte_tau_tolerance_dex)
         if not self.nlte_tau_tolerance_dex >= 0:
             raise ValueError(f"nlte.tau_tolerance_dex must be >= 0, got {self.nlte_tau_tolerance_dex!r}")
@@ -1408,6 +1427,26 @@ _MAGG_SOLAR_LOG_EPS = {"c": 8.56, "n": 7.98, "o": 8.77}
 _ALPHA_ELEMENTS = {"o"}
 
 
+def _normalize_relative_abundances(raw: Any) -> List[str]:
+    """Validate turbospectrum.abundances.relative: element symbols other than Fe, C, N, O."""
+    if raw in (None, "", []):
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    out: List[str] = []
+    for item in raw:
+        key = str(item).strip().lower()
+        if key not in PERIODIC_TABLE or key not in DEFAULT_SOLAR_ABUNDANCE:
+            raise ValueError(f"turbospectrum.abundances.relative: {item!r} is not an element with a solar abundance")
+        if key in {"fe", "h", "he"}:
+            raise ValueError(f"turbospectrum.abundances.relative: {item!r} cannot be given as [X/Fe]")
+        if key in {"c", "n", "o"}:
+            continue  # always [X/Fe]
+        if key not in out:
+            out.append(key)
+    return out
+
+
 def _relative_to_absolute_abundance(key: str, offset: Any, feh: float, alpha: float) -> str:
     """[X/Fe] offset -> absolute log eps for the INDIVIDUAL ABUNDANCES block.
 
@@ -1423,6 +1462,8 @@ def _build_abundance_controls(
     abundances: Mapping[str, Any],
     *,
     feh: Optional[float] = None,
+    relative: Sequence[str] = (),
+    already_absolute: Sequence[str] = (),
 ) -> Tuple[str, str, str, str]:
     """Translate the grid's abundance columns into the bsyn abundance inputs.
 
@@ -1434,6 +1475,11 @@ def _build_abundance_controls(
     :func:`_relative_to_absolute_abundance`; this needs ``feh``. Any other
     element key (e.g. ``fe`` for the Kochukhov grid) is passed through verbatim
     as an absolute abundance, as before.
+
+    Element keys in ``relative`` are [X/Fe] too and become
+    A_sun(magg) + [Fe/H] + [X/Fe] (no [alpha/Fe] added: it is the element's total),
+    except those in ``already_absolute``, whose value an NLTE departure selection has
+    already replaced by the absolute abundance it applied.
 
     Grids synthesised before 2026-10-12 wrote the raw c/n/o offsets into the
     block, i.e. A(C) = A(N) = A(O) ~ 0 (no C, N, O in the line synthesis).
@@ -1456,10 +1502,15 @@ def _build_abundance_controls(
                     "absolute value that bsyn's INDIVIDUAL ABUNDANCES block expects"
                 )
             individual[key] = _relative_to_absolute_abundance(key, normalized[key], feh, alpha)
+    relative_keys = {str(k).lower() for k in relative} - {str(k).lower() for k in already_absolute}
     for key, value in normalized.items():
         if key in {"a", "r", "s", "c", "n", "o"}:
             continue
-        if key in PERIODIC_TABLE:
+        if key in relative_keys:
+            if feh is None:
+                raise ValueError(f"abundance '{key}' is an [X/Fe] value and needs feh")
+            individual[key] = f"{DEFAULT_SOLAR_ABUNDANCE[key] + float(feh) + float(value):+0.3f}"
+        elif key in PERIODIC_TABLE:
             individual[key] = value
 
     lines = [
@@ -1798,7 +1849,7 @@ def _resolve_nlte_ascii_runtime_info(
                 "tau_relabelled": tau_relabelled,
                 "abundance_relabelled": abs(applied_abundance - file_abundance) > 1e-6,
             })
-        except DeparturesNotFound as exc:
+        except (DeparturesNotFound, DeparturesOutOfRange) as exc:
             if selector.missing_departures != "lte":
                 raise
             # A hole in the departure grid: this species is LTE for this star (flagged in nlte_lte_fallback).
@@ -2566,7 +2617,16 @@ def run_single_synthesis(args):
                 ),
             )
 
-    alpha_fe, r_proc, s_proc, individual_abundance_block = _build_abundance_controls(runtime_abundances, feh=feh)
+    nlte_applied = [
+        _normalize_abundance_key(item["species"])
+        for item in (nlte_ascii_info or {}).get("species_info", [])
+        if item.get("mode") != "lte"
+    ]
+    alpha_fe, r_proc, s_proc, individual_abundance_block = _build_abundance_controls(
+        runtime_abundances, feh=feh,
+        relative=getattr(config, "relative_abundances", None) or (),
+        already_absolute=nlte_applied,
+    )
     individual_abundance_count = len(
         [line for line in individual_abundance_block.splitlines() if line.strip()]
     )

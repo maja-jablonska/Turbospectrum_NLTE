@@ -321,14 +321,32 @@ Corners with zero weight (a star on a bracket face) need no departures, so a hol
 A used corner without departures fails the star, unless the entry sets `missing_departures` (below). So does a
 corner whose departure depth scale differs from its model's by more than `turbospectrum.nlte.tau_tolerance_dex`.
 
+#### Element abundances as [X/Fe]: `turbospectrum.abundances.relative`
+
+A grid column named after an element (`ca`, `mg`, ...) is an absolute abundance, log ε, handed to bsyn as is,
+unless the element is listed in `turbospectrum.abundances.relative`:
+
+```json
+"turbospectrum": {"abundances": {"relative": ["mg", "si", "ca", "ti", "cr", "ni"]}}
+```
+
+A listed column holds [X/Fe], and bsyn gets A(X) = A(X)☉ + [Fe/H] + [X/Fe], with the Magg et al. (2022) solar
+values bsyn itself uses (`ABUND_SOURCE 'magg'`). For the alpha elements (O Ne Mg Si S Ar Ca Ti) the listed
+[X/Fe] is the element's total and replaces the `a` ([α/Fe]) scaling for that element; `a` still sets the
+atmosphere and the unlisted alpha elements. `c`, `n` and `o` are always [X/Fe] (`o` on top of `a`) and need not
+be listed. An NLTE entry for a listed element should use `"abundance_column": "<el>"` with
+`"abundance_scale": "relative"`; the solar value defaults to the same table, so the departures match the
+abundance bsyn uses.
+
 #### Holes in a departure grid: `missing_departures`
 
 Published grids have holes, models whose NLTE run did not converge (the Fe grid lacks some very metal-poor
 models, for example). By default (`"error"`) a star that needs departures the grid does not have fails. With
 `"missing_departures": "lte"` on an entry, that element is computed in LTE for that star instead; its other
 elements stay in NLTE. This covers a model with no files at all, a requested abundance the model lacks (exact
-match) and a used bracket corner without files. An abundance outside a model's range under `bracket_abundance:
-"absolute"` is still an error, since that is a mismatch between grid and config rather than a hole.
+match), a used bracket corner without files, and a used corner whose abundances stop short of the one needed
+(published grids are often a step narrower at some models). Keep the sampled [X/Fe] range inside the grid's
+typical coverage, so that only those edge models fall back.
 
 Every NLTE star records which elements fell back, in the stored column `nlte_lte_fallback`: a bitmask over the
 row's NLTE elements in config order (bit 0 = first entry), so 0 means fully NLTE and, for `[Ca, Fe]`, 2 means Fe
@@ -773,6 +791,7 @@ All tests are self-contained, use temporary directories, and require no external
 | Flux/Intensity mode extraction   | `test_spectrum_reconstruction.py`                            |
 | Flux metadata inference          | `test_spectrum_reconstruction.py`                            |
 | NLTE departure handling (ASCII)  | `test_nlte_ascii_departures.py`, `test_nlte_multi_species.py`, `test_nlte_interpolated_atmospheres.py` |
+| Element abundances as [X/Fe]     | `test_relative_abundances.py`                                |
 | Shard merging                    | `test_merge_spectra_shards.py`                               |
 | Dataset validation               | `test_validate_dataset.py`                                   |
 | Shard completeness checking      | `test_validate_dataset.py`                                   |
