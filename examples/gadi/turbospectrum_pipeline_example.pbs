@@ -790,10 +790,14 @@ else
                 >> "${log_file}" 2>&1; then
                 end=$(date +%s)
                 echo "runtime_seconds=$((end-start)) attempt=${attempt}" >> "${log_file}"
+                # The shard's result is in tmp_out; its per-model work files (~20 per model) are not
+                # needed, and keeping them until the job's final cleanup can exhaust the project's
+                # inode quota on a long run (or leave them behind for good if the job dies).
+                rm -rf "${attempt_scratch}"
                 return 0
             fi
 
-            rm -rf "${tmp_out}"
+            rm -rf "${tmp_out}"  # a failed attempt keeps its work files for debugging
             sleep $(( (RANDOM % 10) + attempt * sleep_base ))
         done
         return 1
