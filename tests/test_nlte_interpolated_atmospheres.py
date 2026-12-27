@@ -252,3 +252,49 @@ def test_corner_out_of_range_falls_back_to_lte_when_allowed(grid):
     assert info["species_info"][0]["mode"] == "lte" and info["lte_fallback"] == 1
     _, _, entries = parse_nlte_info_file(info["nlte_info_file"])
     assert [(e.atomic_number, e.nlte_flag) for e in entries] == [(20, "lte")]
+
+
+def test_non_finite_corner_departures_are_a_hole(grid):
+    """A corner file with NaN coefficients (an unconverged model in a published grid) must never reach bsyn:
+    DeparturesInvalid (a DeparturesNotFound) by default, LTE with the flag set under missing_departures='lte'."""
+    from scripts.nlte_ascii_departures import DeparturesInvalid, DeparturesNotFound
+
+    bad = stem(TEFF[1], LOGG[0], FEH[1])
+    for name in os.listdir(grid / "ca"):
+        if bad in name:
+            a = float(name.split("_abu")[1][:-4])
+            depart = np.full((NLEV, NDEP), 1.0)
+            depart[1, 0] = np.nan
+            write_departures_for_ts(str(grid / "ca" / name), np.array([-5.0003, -1.0, 1.0001]), depart, a)
+    assert issubclass(DeparturesInvalid, DeparturesNotFound)
+    with pytest.raises(DeparturesInvalid, match="non-finite"):
+        run(grid, ca_selector(grid), 5100, 4.3, -0.8, 6.0)
+
+    atoms, dep = grid / "atoms", grid / "dep"
+    atoms.mkdir(); dep.mkdir()
+    (atoms / "atom.ca105b").write_text("ca atom\n")
+    info_file = grid / "SPECIES_LTE_NLTE_Ca.dat"
+    info_file.write_text(
+        "# path for model atom files     ! don't change this line !\n"
+        f"{atoms}/\n#\n"
+        "# path for departure files      ! don't change this line !\n"
+        f"{dep}/\n#\n"
+        "# atomic (N)LTE setup\n"
+        "20\t'Ca'\t'nlte'\t'atom.ca105b'\t'none'\t'ascii'\n"
+    )
+    model = grid / "p5100.0_g+4.300_z-0.800_abcd1234.interp.mod"
+    model.write_text("'ppINTERPOL'  3    5000.  4.30 0 0.00\n"
+                     + "".join(f"{t} 5000.00 1.0000 4.0000 0.0000 1.0E+00 {t}\n" for t in MODEL_TAU))
+    for c in corners():
+        write_marcs(grid / f"{stem(*c)}.mod", ["-5.0003", "-1.0000", "1.0001"])
+    bracket = {"geom": "p", "node_path": None, "widen": 0, "teff": TEFF, "logg": LOGG, "feh": FEH,
+               "paths": [str(grid / f"{stem(*c)}.mod") for c in corners()]}
+    config = TurbospectrumConfig(project_root=str(grid), nlte=True, nlte_info_file=str(info_file),
+                                 tmp_dir=str(grid / "runtime"), atmosphere_selection="interpolate")
+    sel = normalize_nlte_ascii_selectors([dict(directory=str(grid / "ca"), species="Ca", abundance_column="ca",
+                                               abundance_scale="absolute", missing_departures="lte")])
+    columns = build_nlte_ascii_selector_columns(1, sel)
+    params = {"teff": 5100.0, "logg": 4.3, "feh": -0.8, "ca": 6.0, **{k: v[0] for k, v in columns.items()}}
+    info = _resolve_nlte_ascii_runtime_info(params=params, config=config, model_input_path=str(model), atm_bracket=bracket)
+    assert info["species_info"][0]["mode"] == "lte" and info["lte_fallback"] == 1
+    assert "non-finite" in info["species_info"][0]["fallback_reason"]

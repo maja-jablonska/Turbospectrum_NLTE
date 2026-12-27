@@ -423,6 +423,8 @@ def _corner_departures(
     total, tau = None, None
     for path, weight in parts:
         _, tau, b = read_departure_ascii(path)
+        if not (np.all(np.isfinite(b)) and np.all(np.isfinite(tau))):
+            raise DeparturesInvalid(f"{label}: non-finite values in departure file {path}")
         total = weight * b if total is None else total + weight * b
     return total, tau, parts
 
@@ -546,6 +548,21 @@ class DeparturesNotFound(FileNotFoundError):
 
 class DeparturesOutOfRange(ValueError):
     """A bracket corner's departures stop short of the abundance needed (the grid's edge at that model)."""
+
+
+class DeparturesInvalid(DeparturesNotFound):
+    """A departure file holds non-finite coefficients (a model the NLTE code did not converge): treated as a hole.
+
+    Published grids have such files, e.g. the Ca MARCS grid at 2900-3100 K, [Fe/H] -3/-4 dwarfs; passed to bsyn
+    they make the whole spectrum NaN."""
+
+
+def require_finite_departures(path: str, label: str) -> None:
+    """Raise DeparturesInvalid when the departure file at ``path`` has a non-finite log tau or coefficient."""
+    _, tau, b = read_departure_ascii(path)
+    bad = int(np.count_nonzero(~np.isfinite(b)) + np.count_nonzero(~np.isfinite(tau)))
+    if bad:
+        raise DeparturesInvalid(f"{label}: {bad} non-finite values in departure file {path}")
 
 
 @dataclasses.dataclass(frozen=True)

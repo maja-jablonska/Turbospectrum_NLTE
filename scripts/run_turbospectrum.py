@@ -29,6 +29,7 @@ try:
         interpolate_bracket_departures,
         DeparturesNotFound,
         DeparturesOutOfRange,
+        require_finite_departures,
         DEFAULT_SOLAR_ABUNDANCE,
         read_interpolated_model_log_tau,
         read_marcs_log_tau5,
@@ -47,6 +48,7 @@ except ImportError:
         interpolate_bracket_departures,
         DeparturesNotFound,
         DeparturesOutOfRange,
+        require_finite_departures,
         DEFAULT_SOLAR_ABUNDANCE,
         read_interpolated_model_log_tau,
         read_marcs_log_tau5,
@@ -1804,6 +1806,8 @@ def _resolve_nlte_ascii_runtime_info(
                 abundance=target_abundance,
                 match=selector.match,
             )
+            # a published grid can hold unconverged (NaN) models: a hole, never passed to bsyn
+            require_finite_departures(selected_candidate.path, f"{selector.species} model {model_stem}")
             departure_for_bsyn, tau_offset_dex = align_departure_tau(
                 selected_candidate.path,
                 str(model_input_path),
